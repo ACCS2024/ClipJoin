@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -510,6 +511,24 @@ public class VideoMergeService
         }
     }
 
+    // Share of a group's progress bar taken by each phase.
+    private const double SegmentPhaseEnd = 60;   // 0–60 %   remux/normalise every episode to .ts (parallel)
+    private const double ConcatPhaseEnd = 65;    // 60–65 %  concatenate .ts segments
+    private const double Mp4PhaseEnd = 90;       // 65–90 %  .ts → .mp4
+                                                 // 90–100 % integrity verification
+
+    /// <summary>
+    /// Merges all episodes of <paramref name="group"/> into <paramref name="outputFile"/>.
+    ///
+    /// Pipeline (episodes → .ts → merged.ts → .mp4) with these guarantees:
+    ///  • Audio is never blindly stream-copied: every episode is probed first and only episodes
+    ///    whose audio matches the merged track are copied, the rest are normalised
+    ///    (<see cref="AudioPlan"/>).
+    ///  • The result is written to a temporary file and fully verified (complete audio decode +
+    ///    duration sanity) before it replaces <paramref name="outputFile"/>. A bad merge is
+    ///    retried once in "safe mode" (all audio re-encoded) and otherwise reported as failed;
+    ///    a corrupt file is never delivered.
+    /// </summary>
     private async Task ConcatVideosAsync(
         string ffmpegPath,
         MergeGroup group,
@@ -521,158 +540,327 @@ public class VideoMergeService
         StringBuilder sessionLog,
         CancellationToken cancellationToken)
     {
-        // Temp directory for all intermediate .ts files for this group
+        var count = group.VideoFiles.Count;
         var tempDir = Path.Combine(Path.GetTempPath(), $"clipjoin_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
 
         var tsListFile = Path.Combine(tempDir, "concat.txt");
         var mergedTs = Path.Combine(tempDir, "merged.ts");
+        var partFile = outputFile + ".part";   // same directory → final Move is an atomic rename
+
+        var logLock = new object();
+        void Log(string line) { lock (logLock) sessionLog.AppendLine(line); }
+
+        void Report(string task, double folderPct, string? logMessage = null) =>
+            progress.Report(new MergeProgress
+            {
+                StatusMessage = $"正在合并: {group.Name}",
+                CurrentTask = task,
+                CompletedFolders = groupIndex,
+                TotalFolders = totalGroups,
+                FolderPercent = folderPct,
+                TotalPercent = (groupIndex + folderPct / 100.0) / totalGroups * 100,
+                Elapsed = stopwatch.Elapsed,
+                EstimatedRemaining = EstimateRemaining(stopwatch.Elapsed, groupIndex + folderPct / 100.0, totalGroups),
+                LogMessage = logMessage
+            });
 
         try
         {
-            // Compute total duration for progress tracking
-            double totalDuration = 0;
-            foreach (var video in group.VideoFiles)
-                totalDuration += await FFmpegHelper.GetVideoDurationAsync(video, cancellationToken);
+            // ── Step 0: probe every episode once, in parallel ───────────────────────────
+            Report($"正在分析 {count} 个分集...", 0);
+            var infos = await ProbeAllAsync(group.VideoFiles, cancellationToken);
+            var totalDuration = infos.Sum(i => i.Duration);
 
-            sessionLog.AppendLine($"  操作: MP4→TS→MP4 无损合并（方案A，消除 edit list 累积）");
-            sessionLog.AppendLine($"  输出文件: {outputFile}");
-            sessionLog.AppendLine($"  总时长: {FormatTimeSpan(TimeSpan.FromSeconds(totalDuration))}");
-            sessionLog.AppendLine($"  分集数量: {group.VideoFiles.Count}");
+            Log($"  操作: MP4→TS→MP4 合并（逐集分析音频，参数不一致自动统一，合并后全轨解码校验）");
+            Log($"  输出文件: {outputFile}");
+            Log($"  总时长: {FormatTimeSpan(TimeSpan.FromSeconds(totalDuration))}");
+            Log($"  分集数量: {count}");
 
-            progress.Report(new MergeProgress
+            var videoCodecs = infos.Select(i => i.VideoCodec ?? "none").Distinct().ToList();
+            if (videoCodecs.Count > 1)
+                Log($"  ⚠ 各分集视频编码不一致: {string.Join(", ", videoCodecs)}（视频不会被重编码，播放器兼容性无法保证）");
+
+            var audios = infos.Select(i => i.Audio).ToList();
+            var plan = AudioPlan.Create(audios);
+
+            for (int i = 0; i < count; i++)
+                Log($"    音频[{i + 1,3}] {Path.GetFileName(group.VideoFiles[i])}: {audios[i]?.ToString() ?? "无音轨"}");
+            Log($"  音频方案: {plan.Summary}");
+
+            Report($"总时长: {FormatTimeSpan(TimeSpan.FromSeconds(totalDuration))}，正在转换为 TS 格式...", 0,
+                $"[{DateTime.Now:HH:mm:ss}] 合并 {count} 个文件，总时长 {FormatTimeSpan(TimeSpan.FromSeconds(totalDuration))}"
+                + (plan.AdjustedCount > 0 ? $"\n[{DateTime.Now:HH:mm:ss}] ⚠ {plan.Summary}" : ""));
+
+            var tsFiles = Enumerable.Range(0, count).Select(i => Path.Combine(tempDir, $"seg_{i:D4}.ts")).ToList();
+            var produced = new AudioAction?[count];   // action each existing .ts was built with (for reuse on retry)
+
+            for (int attempt = 1; ; attempt++)
             {
-                StatusMessage = $"正在合并: {group.Name}",
-                CurrentTask = $"总时长: {FormatTimeSpan(TimeSpan.FromSeconds(totalDuration))}，正在转换为 TS 格式 (0/{group.VideoFiles.Count})...",
-                CompletedFolders = groupIndex,
-                TotalFolders = totalGroups,
-                FolderPercent = 0,
-                TotalPercent = (double)groupIndex / totalGroups * 100,
-                Elapsed = stopwatch.Elapsed,
-                EstimatedRemaining = EstimateRemaining(stopwatch.Elapsed, groupIndex, totalGroups),
-                LogMessage = $"[{DateTime.Now:HH:mm:ss}] 合并 {group.VideoFiles.Count} 个文件，总时长 {FormatTimeSpan(TimeSpan.FromSeconds(totalDuration))}"
-            });
+                // ── Step 1: episode → .ts (parallel); outliers get their audio normalised ──
+                await BuildSegmentsAsync(ffmpegPath, group, infos, plan, tsFiles, produced,
+                    Log, Report, cancellationToken);
 
-            // ── Step 1: remux each MP4 → .ts (strips edit list, resets timestamps) ──
-            // Each file may have a different video codec, so detect BSF per file.
-            var tsFiles = new List<string>();
-            for (int i = 0; i < group.VideoFiles.Count; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
+                // ── Step 2: concatenate all .ts ───────────────────────────────────────────
+                var tsLines = tsFiles.Select(f => $"file '{f.Replace("'", "'\\''")}'").ToList();
+                await File.WriteAllLinesAsync(tsListFile, tsLines, cancellationToken);
 
-                var src = group.VideoFiles[i];
-                var tsFile = Path.Combine(tempDir, $"seg_{i:D4}.ts");
-                tsFiles.Add(tsFile);
+                var concatTsArgs = $"-hide_banner -nostdin -loglevel error -f concat -safe 0 -i \"{tsListFile}\" -c copy -y \"{mergedTs}\"";
+                Log($"  合并命令: {ffmpegPath} {concatTsArgs}");
+                Report("正在拼接所有片段...", SegmentPhaseEnd,
+                    $"[{DateTime.Now:HH:mm:ss}] 正在拼接 {count} 个 TS 片段...");
+                await RunFFmpegAsync(ffmpegPath, concatTsArgs, 0, null, "合并 TS 片段失败", cancellationToken);
 
-                var videoCodec = await FFmpegHelper.GetVideoCodecAsync(src, cancellationToken);
-                var bsf = FFmpegHelper.GetMp4ToAnnexBFilter(videoCodec);
-                var bsfArg = bsf != null ? $"-bsf:v {bsf} " : "";
+                // ── Step 3: merged.ts → temporary .mp4 (restore container, faststart) ─────
+                var toMp4Args = $"-hide_banner -nostdin -loglevel error -stats -i \"{mergedTs}\" " +
+                                $"-map 0:v:0? -map 0:a:0? -c copy -movflags +faststart -f mp4 -y \"{partFile}\"";
+                Log($"  输出命令: {ffmpegPath} {toMp4Args}");
+                Report("正在生成最终 MP4...", ConcatPhaseEnd);
+                await RunFFmpegAsync(ffmpegPath, toMp4Args, totalDuration,
+                    frac => Report($"生成 MP4: {frac * 100:F0}%",
+                        ConcatPhaseEnd + frac * (Mp4PhaseEnd - ConcatPhaseEnd)),
+                    "生成最终 MP4 失败", cancellationToken);
 
-                var toTsArgs = $"-hide_banner -nostdin -i \"{src}\" -c copy {bsfArg}-f mpegts -y \"{tsFile}\"";
-                sessionLog.AppendLine($"  TS[{i + 1}/{group.VideoFiles.Count}] codec={videoCodec ?? "?"} bsf={bsf ?? "none"}: {ffmpegPath} {toTsArgs}");
+                // ── Step 4: verify before delivering ──────────────────────────────────────
+                Report("正在校验音轨完整性...", Mp4PhaseEnd);
+                var problem = await VerifyMergedFileAsync(ffmpegPath, partFile, plan, totalDuration, cancellationToken);
+                if (problem == null)
+                {
+                    Log($"  校验: 通过（音轨完整解码无错误，音视频时长一致）");
+                    break;
+                }
 
-                await RunFFmpegAsync(ffmpegPath, toTsArgs, cancellationToken,
-                    onProgress: pct =>
-                    {
-                        // Phase 1 occupies 0-50% of folder progress
-                        var folderPct = (i + pct / 100.0) / group.VideoFiles.Count * 50.0;
-                        var totalPct = (groupIndex + folderPct / 100.0) / totalGroups * 100;
-                        progress.Report(new MergeProgress
-                        {
-                            StatusMessage = $"正在合并: {group.Name}",
-                            CurrentTask = $"转换 TS ({i + 1}/{group.VideoFiles.Count}): {Path.GetFileName(src)}",
-                            CompletedFolders = groupIndex,
-                            TotalFolders = totalGroups,
-                            FolderPercent = folderPct,
-                            TotalPercent = totalPct,
-                            Elapsed = stopwatch.Elapsed,
-                            EstimatedRemaining = EstimateRemaining(stopwatch.Elapsed, groupIndex + folderPct / 100.0, totalGroups)
-                        });
-                    },
-                    errorContext: $"转换 TS 失败: {Path.GetFileName(src)}");
+                Log($"  校验: 未通过 — {problem}");
+                try { File.Delete(partFile); } catch { /* best-effort */ }
+
+                if (plan.IsForced || !plan.HasAudio)
+                    throw new InvalidOperationException($"合并结果未通过完整性校验，已放弃输出: {problem}");
+
+                // Probe-based plan was not enough → retry once re-encoding every episode's audio.
+                plan = AudioPlan.Create(audios, forceTranscodeAll: true);
+                Log($"  降级重试 (第 {attempt + 1} 次): {plan.Summary}");
+                Report("校验未通过，正在以安全模式（统一重编码音频）重试...", 0,
+                    $"[{DateTime.Now:HH:mm:ss}] ⚠ 校验未通过（{problem}），改用安全模式重试");
             }
 
-            // ── Step 2: concat all .ts into a single merged.ts ──
-            var tsLines = tsFiles.Select(f => $"file '{f.Replace("'", "'\\''")}'").ToList();
-            await File.WriteAllLinesAsync(tsListFile, tsLines, cancellationToken);
-
-            sessionLog.AppendLine($"  合并 TS 列表: {tsListFile}");
-
-            var concatTsArgs = $"-hide_banner -nostdin -f concat -safe 0 -i \"{tsListFile}\" -c copy -y \"{mergedTs}\"";
-            sessionLog.AppendLine($"  合并命令: {ffmpegPath} {concatTsArgs}");
-
-            progress.Report(new MergeProgress
-            {
-                StatusMessage = $"正在合并: {group.Name}",
-                CurrentTask = "正在拼接所有片段...",
-                CompletedFolders = groupIndex,
-                TotalFolders = totalGroups,
-                FolderPercent = 50,
-                TotalPercent = (groupIndex + 0.5) / totalGroups * 100,
-                Elapsed = stopwatch.Elapsed,
-                EstimatedRemaining = EstimateRemaining(stopwatch.Elapsed, groupIndex + 0.5, totalGroups),
-                LogMessage = $"[{DateTime.Now:HH:mm:ss}] 正在拼接 {group.VideoFiles.Count} 个 TS 片段..."
-            });
-
-            await RunFFmpegAsync(ffmpegPath, concatTsArgs, cancellationToken,
-                onProgress: null,
-                errorContext: "合并 TS 片段失败");
-
-            // ── Step 3: remux merged.ts → final MP4 (restore container, add faststart) ──
-            var toMp4Args = $"-hide_banner -nostdin -i \"{mergedTs}\" -c copy -movflags +faststart -y \"{outputFile}\"";
-            sessionLog.AppendLine($"  输出命令: {ffmpegPath} {toMp4Args}");
-
-            progress.Report(new MergeProgress
-            {
-                StatusMessage = $"正在合并: {group.Name}",
-                CurrentTask = "正在生成最终 MP4...",
-                CompletedFolders = groupIndex,
-                TotalFolders = totalGroups,
-                FolderPercent = 75,
-                TotalPercent = (groupIndex + 0.75) / totalGroups * 100,
-                Elapsed = stopwatch.Elapsed,
-                EstimatedRemaining = EstimateRemaining(stopwatch.Elapsed, groupIndex + 0.75, totalGroups)
-            });
-
-            await RunFFmpegAsync(ffmpegPath, toMp4Args, cancellationToken,
-                onProgress: pct =>
-                {
-                    var folderPct = 75.0 + pct / 100.0 * 25.0;
-                    var totalPct = (groupIndex + folderPct / 100.0) / totalGroups * 100;
-                    progress.Report(new MergeProgress
-                    {
-                        StatusMessage = $"正在合并: {group.Name}",
-                        CurrentTask = $"生成 MP4: {pct:F0}%",
-                        CompletedFolders = groupIndex,
-                        TotalFolders = totalGroups,
-                        FolderPercent = folderPct,
-                        TotalPercent = totalPct,
-                        Elapsed = stopwatch.Elapsed,
-                        EstimatedRemaining = EstimateRemaining(stopwatch.Elapsed, groupIndex + folderPct / 100.0, totalGroups)
-                    });
-                },
-                errorContext: "生成最终 MP4 失败");
-
-            sessionLog.AppendLine($"  结果: 成功");
+            File.Move(partFile, outputFile, overwrite: true);
+            Log($"  结果: 成功");
         }
         finally
         {
-            // Clean up all temporary files
-            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); }
-            catch { /* best-effort */ }
+            try { if (File.Exists(partFile)) File.Delete(partFile); } catch { /* best-effort */ }
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { /* best-effort */ }
+        }
+    }
+
+    /// <summary>Probes all files concurrently; throws a descriptive error for unreadable files.</summary>
+    private static async Task<MediaInfo[]> ProbeAllAsync(
+        IReadOnlyList<string> files,
+        CancellationToken cancellationToken)
+    {
+        using var gate = new SemaphoreSlim(Math.Clamp(Environment.ProcessorCount, 1, 8));
+        var tasks = files.Select(async file =>
+        {
+            await gate.WaitAsync(cancellationToken);
+            try
+            {
+                return await FFmpegHelper.ProbeMediaAsync(file, cancellationToken)
+                       ?? throw new InvalidOperationException(
+                           $"无法读取媒体信息（文件损坏或格式不支持）: {Path.GetFileName(file)}");
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToArray();
+
+        return await Task.WhenAll(tasks);
+    }
+
+    /// <summary>
+    /// Step 1: converts every episode into an MPEG-TS segment, a few at a time.
+    /// Segments that already exist from a previous attempt with an identical audio action are reused.
+    /// </summary>
+    private static async Task BuildSegmentsAsync(
+        string ffmpegPath,
+        MergeGroup group,
+        MediaInfo[] infos,
+        AudioPlan plan,
+        IReadOnlyList<string> tsFiles,
+        AudioAction?[] produced,
+        Action<string> log,
+        Action<string, double, string?> report,
+        CancellationToken cancellationToken)
+    {
+        var count = infos.Length;
+        var fractions = new double[count];
+        var degree = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+
+        void ReportSegments()
+        {
+            double sum; int done;
+            lock (fractions) { sum = fractions.Sum(); done = fractions.Count(f => f >= 1); }
+            report($"转换 TS: 已完成 {done}/{count}", sum / count * SegmentPhaseEnd, null);
+        }
+
+        using var gate = new SemaphoreSlim(degree);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Exception? failure = null;
+
+        var tasks = Enumerable.Range(0, count).Select(async i =>
+        {
+            var token = cts.Token;
+            await gate.WaitAsync(token);
+            try
+            {
+                var action = plan.Actions[i];
+                if (produced[i] == action && File.Exists(tsFiles[i]))
+                {
+                    lock (fractions) fractions[i] = 1;
+                    ReportSegments();
+                    return;
+                }
+
+                var src = group.VideoFiles[i];
+                var args = BuildSegmentArgs(src, tsFiles[i], infos[i], action, plan.Target);
+                log($"  TS[{i + 1}/{count}] {action,-9} video={infos[i].VideoCodec ?? "none"}: {ffmpegPath} {args}");
+
+                await RunFFmpegAsync(ffmpegPath, args, infos[i].Duration,
+                    frac =>
+                    {
+                        lock (fractions) fractions[i] = Math.Min(frac, 0.999);
+                        ReportSegments();
+                    },
+                    $"转换 TS 失败: {Path.GetFileName(src)}", token);
+
+                produced[i] = action;
+                lock (fractions) fractions[i] = 1;
+                ReportSegments();
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Interlocked.CompareExchange(ref failure, ex, null);
+                cts.Cancel();   // stop the other workers; the first real error is rethrown below
+                throw;
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToArray();
+
+        try
+        {
+            await Task.WhenAll(tasks);
+        }
+        catch
+        {
+            if (cancellationToken.IsCancellationRequested) throw;
+            if (failure != null) ExceptionDispatchInfo.Capture(failure).Throw();
+            throw;
         }
     }
 
     /// <summary>
-    /// Runs an FFmpeg command, tracks progress via stderr, and throws on non-zero exit.
-    /// Handles cancellation by killing the process and cleaning up partial output.
+    /// Builds the ffmpeg arguments that turn one episode into an MPEG-TS segment.
+    /// Video is always stream-copied; audio depends on <paramref name="action"/>.
+    /// Streams are mapped explicitly so cover art, subtitles and data tracks never leak into the TS.
+    /// </summary>
+    private static string BuildSegmentArgs(string src, string tsFile, MediaInfo info, AudioAction action, AudioTarget? target)
+    {
+        var bsf = FFmpegHelper.GetMp4ToAnnexBFilter(info.VideoCodec);
+        var bsfArg = bsf != null ? $"-bsf:v {bsf} " : "";
+        const string common = "-hide_banner -nostdin -loglevel error -stats";
+
+        switch (action)
+        {
+            case AudioAction.Transcode when target != null:
+                // aresample=async=1 keeps audio in sync with video across timestamp gaps/overlaps.
+                return $"{common} -i \"{src}\" -map 0:V:0? -map 0:a:0 -sn -dn -c:v copy {bsfArg}" +
+                       $"-c:a aac -b:a {target.BitrateKbps}k -ar {target.SampleRate} -ac {target.Channels} " +
+                       $"-af aresample=async=1:first_pts=0 -f mpegts -y \"{tsFile}\"";
+
+            case AudioAction.Silence when target != null:
+                var dur = info.Duration > 0
+                    ? $"-t {info.Duration.ToString("0.###", CultureInfo.InvariantCulture)} "
+                    : "";
+                return $"{common} -i \"{src}\" -f lavfi {dur}" +
+                       $"-i anullsrc=channel_layout={target.ChannelLayout}:sample_rate={target.SampleRate} " +
+                       $"-map 0:V:0? -map 1:a:0 -sn -dn -c:v copy {bsfArg}" +
+                       $"-c:a aac -b:a {target.BitrateKbps}k -shortest -f mpegts -y \"{tsFile}\"";
+
+            default: // Copy / None
+                return $"{common} -i \"{src}\" -map 0:V:0? -map 0:a:0? -sn -dn -c copy {bsfArg}" +
+                       $"-f mpegts -y \"{tsFile}\"";
+        }
+    }
+
+    /// <summary>
+    /// Verifies the merged file. Returns null when it is fit to deliver, otherwise a description
+    /// of what is wrong.
+    ///  1. the audio track decodes completely with zero errors (mirrors the downstream transcoder's check);
+    ///  2. audio and video lengths agree (catches silently mis-decoded audio, e.g. wrong sample rate);
+    ///  3. total length matches the sum of the episodes (catches dropped/duplicated content).
+    /// </summary>
+    private static async Task<string?> VerifyMergedFileAsync(
+        string ffmpegPath,
+        string file,
+        AudioPlan plan,
+        double expectedDuration,
+        CancellationToken cancellationToken)
+    {
+        var info = await FFmpegHelper.ProbeMediaAsync(file, cancellationToken);
+        if (info == null)
+            return "无法读取合并结果文件";
+
+        if (plan.HasAudio)
+        {
+            if (info.Audio == null)
+                return "合并结果缺少音轨";
+
+            var decode = await FFmpegHelper.VerifyAudioDecodeAsync(ffmpegPath, file, cancellationToken);
+            if (!decode.Ok)
+                return $"音轨解码出错（退出码 {decode.ExitCode}，{decode.ErrorLines} 行错误，首条: {Truncate(decode.FirstError, 120)}）";
+
+            if (info.VideoDuration is > 0 && info.AudioDuration is > 0)
+            {
+                var diff = Math.Abs(info.VideoDuration.Value - info.AudioDuration.Value);
+                var allowed = Math.Max(3.0, info.VideoDuration.Value * 0.02);
+                if (diff > allowed)
+                    return $"音视频时长不一致（视频 {info.VideoDuration:F1}s，音频 {info.AudioDuration:F1}s）";
+            }
+        }
+
+        if (expectedDuration > 0)
+        {
+            var diff = Math.Abs(info.Duration - expectedDuration);
+            var allowed = Math.Max(10.0, expectedDuration * 0.02);
+            if (diff > allowed)
+                return $"总时长与各分集之和不符（期望 {expectedDuration:F1}s，实际 {info.Duration:F1}s）";
+        }
+
+        return null;
+    }
+
+    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "…";
+
+    /// <summary>
+    /// Runs an FFmpeg command and throws on a non-zero exit code. Progress is derived from the
+    /// <c>time=</c> field of the stats output relative to <paramref name="durationSeconds"/>
+    /// (reported as 0..1). The tail of stderr is included in the exception to make failures diagnosable.
+    /// Cancellation kills the process.
     /// </summary>
     private static async Task RunFFmpegAsync(
         string ffmpegPath,
         string arguments,
-        CancellationToken cancellationToken,
+        double durationSeconds,
         Action<double>? onProgress,
-        string errorContext)
+        string errorContext,
+        CancellationToken cancellationToken)
     {
         var psi = new ProcessStartInfo
         {
@@ -681,38 +869,42 @@ public class VideoMergeService
             CreateNoWindow = true,
             UseShellExecute = false,
             RedirectStandardOutput = false,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            StandardErrorEncoding = Encoding.UTF8
         };
 
         using var proc = Process.Start(psi)
             ?? throw new InvalidOperationException($"无法启动 FFmpeg 进程: {errorContext}");
 
-        if (onProgress != null)
+        var tail = new Queue<string>();
+        var stderrReader = Task.Run(async () =>
         {
-            _ = Task.Run(async () =>
+            try
             {
-                try
+                while (await proc.StandardError.ReadLineAsync(CancellationToken.None) is { } line)
                 {
-                    using var reader = proc.StandardError;
-                    while (await reader.ReadLineAsync(CancellationToken.None) is { } line)
+                    var timeIdx = line.LastIndexOf("time=", StringComparison.Ordinal);
+                    if (timeIdx >= 0 && line.Contains("bitrate=", StringComparison.Ordinal))
                     {
-                        var timeIdx = line.IndexOf("time=", StringComparison.Ordinal);
-                        if (timeIdx >= 0)
+                        if (onProgress != null && durationSeconds > 0)
                         {
                             var timeStr = line[(timeIdx + 5)..].Split(' ')[0];
                             if (TryParseFFmpegTime(timeStr, out var currentTime))
-                                onProgress(Math.Min(100, currentTime));
+                                onProgress(Math.Clamp(currentTime / durationSeconds, 0, 1));
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(line))
+                    {
+                        lock (tail)
+                        {
+                            tail.Enqueue(line.Trim());
+                            if (tail.Count > 20) tail.Dequeue();
                         }
                     }
                 }
-                catch { /* ignore */ }
-            }, CancellationToken.None);
-        }
-        else
-        {
-            // Still need to drain stderr to avoid blocking
-            _ = proc.StandardError.ReadToEndAsync(CancellationToken.None);
-        }
+            }
+            catch { /* ignore stderr parsing errors */ }
+        }, CancellationToken.None);
 
         try
         {
@@ -725,8 +917,16 @@ public class VideoMergeService
             throw;
         }
 
+        await stderrReader;   // make sure the whole stderr has been consumed
+
         if (proc.ExitCode != 0)
-            throw new InvalidOperationException($"{errorContext} (FFmpeg 退出代码: {proc.ExitCode})");
+        {
+            string detail;
+            lock (tail) detail = string.Join(" | ", tail.TakeLast(3));
+            throw new InvalidOperationException(
+                $"{errorContext} (FFmpeg 退出代码: {proc.ExitCode})" +
+                (detail.Length > 0 ? $" — {Truncate(detail, 300)}" : ""));
+        }
     }
 
     /// <summary>

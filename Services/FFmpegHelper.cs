@@ -1,9 +1,12 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
+using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -197,33 +200,163 @@ public static class FFmpegHelper
     }
 
     /// <summary>
-    /// Gets the video codec name (e.g. "h264", "hevc", "av1") of the first video stream.
-    /// Returns null if the file has no video stream.
+    /// Probes a media file with a single ffprobe call: video codec, the first audio stream's
+    /// parameters (codec / profile / sample rate / channels) and the durations.
+    /// Returns null when ffprobe cannot read the file.
     /// </summary>
-    public static async Task<string?> GetVideoCodecAsync(
+    public static async Task<MediaInfo?> ProbeMediaAsync(
         string filePath,
         CancellationToken cancellationToken = default)
     {
         var ffprobe = FindFFprobe() ?? FFprobeExePath;
+        var args = "-v error -show_entries "
+                   + "format=duration:stream=codec_type,codec_name,profile,sample_rate,channels,duration"
+                   + ":stream_disposition=attached_pic "
+                   + $"-of json \"{filePath}\"";
 
+        var (exitCode, stdout, _) = await RunCaptureAsync(ffprobe, args, cancellationToken);
+        if (exitCode != 0 || string.IsNullOrWhiteSpace(stdout))
+            return null;
+
+        try
+        {
+            return ParseProbeJson(stdout);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static MediaInfo ParseProbeJson(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        string? videoCodec = null;
+        double? videoDuration = null;
+        AudioStreamInfo? audio = null;
+        double? audioDuration = null;
+        double maxStreamDuration = 0;
+
+        if (root.TryGetProperty("streams", out var streams))
+        {
+            foreach (var s in streams.EnumerateArray())
+            {
+                var type = ReadString(s, "codec_type");
+                var duration = ReadDouble(s, "duration");
+                if (duration is > 0) maxStreamDuration = Math.Max(maxStreamDuration, duration.Value);
+
+                if (type == "video" && videoCodec == null && !IsAttachedPicture(s))
+                {
+                    videoCodec = ReadString(s, "codec_name");
+                    videoDuration = duration;
+                }
+                else if (type == "audio" && audio == null)
+                {
+                    audio = new AudioStreamInfo(
+                        CodecName: ReadString(s, "codec_name") ?? "",
+                        Profile: ReadString(s, "profile") ?? "",
+                        SampleRate: (int)(ReadDouble(s, "sample_rate") ?? 0),
+                        Channels: (int)(ReadDouble(s, "channels") ?? 0));
+                    audioDuration = duration;
+                }
+            }
+        }
+
+        double formatDuration = 0;
+        if (root.TryGetProperty("format", out var format))
+            formatDuration = ReadDouble(format, "duration") ?? 0;
+
+        return new MediaInfo(
+            VideoCodec: string.IsNullOrEmpty(videoCodec) ? null : videoCodec,
+            VideoDuration: videoDuration,
+            Audio: audio,
+            AudioDuration: audioDuration,
+            Duration: formatDuration > 0 ? formatDuration : maxStreamDuration);
+    }
+
+    private static bool IsAttachedPicture(JsonElement stream) =>
+        stream.TryGetProperty("disposition", out var d)
+        && d.TryGetProperty("attached_pic", out var ap)
+        && ap.ValueKind == JsonValueKind.Number
+        && ap.GetInt32() == 1;
+
+    private static string? ReadString(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static double? ReadDouble(JsonElement e, string name)
+    {
+        if (!e.TryGetProperty(name, out var v)) return null;
+        if (v.ValueKind == JsonValueKind.Number) return v.GetDouble();
+        if (v.ValueKind == JsonValueKind.String &&
+            double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+            return d;
+        return null;
+    }
+
+    /// <summary>
+    /// Fully decodes the first audio track (no output file) and reports whether the decoder
+    /// produced any error at all. This is the only reliable proof that the audio data matches
+    /// the parameters declared in the container header: the header only describes the first
+    /// episode, so inspecting it with ffprobe says nothing about the remaining ones.
+    /// Passing requires exit code 0 and a completely empty stderr at <c>-v error</c>.
+    /// </summary>
+    public static async Task<AudioVerifyResult> VerifyAudioDecodeAsync(
+        string ffmpegPath,
+        string filePath,
+        CancellationToken cancellationToken = default)
+    {
+        var args = $"-hide_banner -nostdin -v error -i \"{filePath}\" -vn -sn -dn -map 0:a:0 -f null -";
+        var (exitCode, _, stderr) = await RunCaptureAsync(ffmpegPath, args, cancellationToken);
+
+        var lines = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return new AudioVerifyResult(
+            Ok: exitCode == 0 && lines.Length == 0,
+            ExitCode: exitCode,
+            ErrorLines: lines.Length,
+            FirstError: lines.Length > 0 ? lines[0] : "");
+    }
+
+    /// <summary>
+    /// Runs a console tool to completion, capturing stdout and stderr concurrently
+    /// (so neither pipe can fill up and block the process). Kills the process on cancellation.
+    /// </summary>
+    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunCaptureAsync(
+        string exe,
+        string arguments,
+        CancellationToken cancellationToken)
+    {
         var psi = new ProcessStartInfo
         {
-            FileName = ffprobe,
-            Arguments = $"-v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 \"{filePath}\"",
+            FileName = exe,
+            Arguments = arguments,
             CreateNoWindow = true,
             UseShellExecute = false,
             RedirectStandardOutput = true,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
         };
 
-        using var proc = Process.Start(psi);
-        if (proc == null) return null;
+        using var proc = Process.Start(psi)
+            ?? throw new InvalidOperationException($"无法启动进程: {exe}");
 
-        var output = (await proc.StandardOutput.ReadToEndAsync(cancellationToken)).Trim();
-        await proc.WaitForExitAsync(cancellationToken);
-
-        return string.IsNullOrEmpty(output) ? null : output.Split(',')[0].Trim();
+        try
+        {
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
+            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
+            await proc.WaitForExitAsync(cancellationToken);
+            return (proc.ExitCode, await stdoutTask, await stderrTask);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+            throw;
+        }
     }
+
 
     /// <summary>
     /// Returns the appropriate MP4-to-Annex-B bitstream filter name for the given video codec,
@@ -235,115 +368,6 @@ public static class FFmpegHelper
         "hevc" or "h265" => "hevc_mp4toannexb",
         _ => null
     };
-
-    /// <summary>
-    /// Gets key audio stream parameters (sample_rate, channels, codec_name) via FFprobe.
-    /// Returns null if the file has no audio stream.
-    /// </summary>
-    public static async Task<AudioStreamInfo?> GetAudioInfoAsync(
-        string filePath,
-        CancellationToken cancellationToken = default)
-    {
-        var ffprobe = FindFFprobe() ?? FFprobeExePath;
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = ffprobe,
-            Arguments = $"-v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels -of csv=p=0 \"{filePath}\"",
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-
-        using var proc = Process.Start(psi);
-        if (proc == null) return null;
-
-        var output = (await proc.StandardOutput.ReadToEndAsync(cancellationToken)).Trim();
-        await proc.WaitForExitAsync(cancellationToken);
-
-        // Expected format: codec_name,sample_rate,channels  e.g. "aac,48000,2"
-        var parts = output.Split(',');
-        if (parts.Length < 3) return null;
-
-        return new AudioStreamInfo(
-            CodecName: parts[0].Trim(),
-            SampleRate: parts[1].Trim(),
-            Channels: parts[2].Trim());
-    }
-
-    /// <summary>
-    /// Returns true when all files in <paramref name="filePaths"/> share the same audio
-    /// codec, sample-rate and channel count. Files without an audio stream are ignored.
-    /// </summary>
-    public static async Task<bool> AudioStreamsCompatibleAsync(
-        IEnumerable<string> filePaths,
-        CancellationToken cancellationToken = default)
-    {
-        AudioStreamInfo? reference = null;
-        foreach (var path in filePaths)
-        {
-            var info = await GetAudioInfoAsync(path, cancellationToken);
-            if (info == null) continue;          // no audio – skip
-            if (reference == null) { reference = info; continue; }
-            if (info != reference) return false;
-        }
-        return true;
-    }
-
-    /// <summary>
-    /// Returns the highest audio sample rate found across all files.
-    /// Used to set a uniform <c>-ar</c> target when re-encoding mixed-rate audio.
-    /// Falls back to 48000 when no audio streams are found.
-    /// </summary>
-    public static async Task<int> GetMaxSampleRateAsync(
-        IEnumerable<string> filePaths,
-        CancellationToken cancellationToken = default)
-    {
-        int max = 44100;
-        foreach (var path in filePaths)
-        {
-            var info = await GetAudioInfoAsync(path, cancellationToken);
-            if (info == null) continue;
-            if (int.TryParse(info.SampleRate, out var rate) && rate > max)
-                max = rate;
-        }
-        return max;
-    }
-
-    /// <summary>
-    /// Gets the duration of a media file in seconds using FFprobe.
-    /// </summary>
-    public static async Task<double> GetVideoDurationAsync(
-        string filePath,
-        CancellationToken cancellationToken = default)
-    {
-        var ffprobe = FindFFprobe() ?? FFprobeExePath;
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = ffprobe,
-            Arguments = $"-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 \"{filePath}\"",
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-
-        using var proc = Process.Start(psi);
-        if (proc == null) return 0;
-
-        var output = await proc.StandardOutput.ReadToEndAsync(cancellationToken);
-        await proc.WaitForExitAsync(cancellationToken);
-
-        if (double.TryParse(output.Trim(),
-                System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture,
-                out var duration))
-            return duration;
-
-        return 0;
-    }
 
     /// <summary>
     /// Adds <paramref name="directory"/> to the current user's PATH environment variable
@@ -403,6 +427,26 @@ public static class FFmpegHelper
 }
 
 /// <summary>
-/// Audio stream parameters used to detect cross-segment incompatibilities.
+/// Audio stream parameters used to detect cross-episode incompatibilities.
+/// Two episodes can only share one audio track losslessly when all four fields are identical.
 /// </summary>
-public record AudioStreamInfo(string CodecName, string SampleRate, string Channels);
+public record AudioStreamInfo(string CodecName, string Profile, int SampleRate, int Channels)
+{
+    public bool IsAacLc =>
+        CodecName.Equals("aac", StringComparison.OrdinalIgnoreCase) &&
+        Profile.Equals("LC", StringComparison.OrdinalIgnoreCase);
+
+    public override string ToString() =>
+        $"{CodecName}/{(Profile.Length == 0 ? "-" : Profile)}/{SampleRate}Hz/{Channels}ch";
+}
+
+/// <summary>Result of a single ffprobe call.</summary>
+public record MediaInfo(
+    string? VideoCodec,
+    double? VideoDuration,
+    AudioStreamInfo? Audio,
+    double? AudioDuration,
+    double Duration);
+
+/// <summary>Outcome of a full audio decode pass over a merged file.</summary>
+public record AudioVerifyResult(bool Ok, int ExitCode, int ErrorLines, string FirstError);
