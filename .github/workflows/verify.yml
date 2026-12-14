@@ -1,0 +1,32 @@
+name: Verify ClipJoin
+
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: Install FFmpeg and FFprobe
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Run core and media tests
+        run: dotnet test Tests/ClipJoin.Tests.csproj -c Release
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: Build WPF and run Windows settings and window tests
+        run: dotnet test Tests/ClipJoin.Tests.csproj -c Release --filter "FullyQualifiedName~WindowsUiTests|FullyQualifiedName~SettingsTests"

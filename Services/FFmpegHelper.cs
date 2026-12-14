@@ -42,160 +42,157 @@ public static class FFmpegHelper
     /// </summary>
     public static bool NeedsLegacyBuild()
     {
+        if (!OperatingSystem.IsWindows()) return false;
         var ver = Environment.OSVersion.Version;
         // Major < 10  →  Win 7 / 8 / 8.1 / Server 2012
         // Major == 10, Build < 14393  →  Win 10 TH1/TH2 (rare), Server 2016 RTM without update
         return ver.Major < 10 || (ver.Major == 10 && ver.Build < 14393);
     }
 
-    /// <summary>
-    /// Finds the FFmpeg executable. Checks local app directory first, then system PATH.
-    /// Returns the full path or the command name if found in PATH; null otherwise.
-    /// </summary>
-    public static string? FindFFmpeg()
-    {
-        if (File.Exists(FFmpegExePath))
-            return FFmpegExePath;
-
-        if (IsInPath("ffmpeg"))
-            return "ffmpeg";
-
-        return null;
-    }
-
-    /// <summary>
-    /// Finds the FFprobe executable. Checks local app directory first, then system PATH.
-    /// </summary>
-    public static string? FindFFprobe()
-    {
-        if (File.Exists(FFprobeExePath))
-            return FFprobeExePath;
-
-        if (IsInPath("ffprobe"))
-            return "ffprobe";
-
-        return null;
-    }
-
-    /// <summary>
-    /// Returns true if both FFmpeg and FFprobe are available.
-    /// </summary>
+    public static string? FindFFmpeg() => FindTool(FFmpegExePath, "ffmpeg");
+    public static string? FindFFprobe() => FindTool(FFprobeExePath, "ffprobe");
     public static bool IsAvailable() => FindFFmpeg() != null && FindFFprobe() != null;
 
-    /// <summary>
-    /// Downloads and installs FFmpeg to the local app data directory.
-    /// Automatically selects a legacy build for Windows Server 2012 / Windows &lt; 10 build 14393.
-    /// </summary>
+    // Resolving PATH by launching a process blocks startup and used to run ffprobe -version
+    // once for every input. Resolve the full executable path without launching anything.
+    private static string? FindTool(string localPath, string command)
+    {
+        if (File.Exists(localPath)) return localPath;
+        var name = OperatingSystem.IsWindows() ? command + ".exe" : command;
+        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var entry in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var directory = entry.Trim().Trim('"');
+            if (!Path.IsPathFullyQualified(directory)) continue;
+            var file = Path.Combine(directory, name);
+            if (File.Exists(file)) return file;
+        }
+        return null;
+    }
+
+    /// <summary>Stages both tools before replacing an existing local installation.</summary>
     public static async Task DownloadAndInstallAsync(
         IProgress<(string message, double percent)>? progress = null,
         CancellationToken cancellationToken = default)
     {
-        Directory.CreateDirectory(FFmpegDir);
-
-        var zipPath = Path.Combine(AppDataDir, "ffmpeg-download.zip");
-
-        var useLegacy = NeedsLegacyBuild();
-        var url = useLegacy ? LegacyDownloadUrl : DownloadUrl;
-
+        cancellationToken.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(AppDataDir);
+        var stage = Directory.CreateDirectory(Path.Combine(AppDataDir, $"install-{Guid.NewGuid():N}"));
         try
         {
-            progress?.Report((useLegacy
-                ? "检测到旧版系统，正在下载兼容版 FFmpeg 4.4..."
-                : "正在下载 FFmpeg...", 0));
+            var zipPath = Path.Combine(stage.FullName, "ffmpeg.zip");
+            var legacy = NeedsLegacyBuild();
+            progress?.Report((legacy ? "检测到旧版系统，正在下载兼容版 FFmpeg 4.4..." : "正在下载 FFmpeg...", 0));
 
-            using var httpClient = new HttpClient();
-            httpClient.Timeout = TimeSpan.FromMinutes(30);
-
-            using var response = await httpClient.GetAsync(url,
-                HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            response.EnsureSuccessStatusCode();
-
-            var totalBytes = response.Content.Headers.ContentLength ?? -1;
-
-            await using var contentStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await using var fileStream = new FileStream(zipPath, FileMode.Create,
-                FileAccess.Write, FileShare.None, 81920, true);
-
-            var buffer = new byte[81920];
-            long totalRead = 0;
-            int bytesRead;
-
-            while ((bytesRead = await contentStream.ReadAsync(buffer, cancellationToken)) > 0)
+            await DownloadAsync(legacy ? LegacyDownloadUrl : DownloadUrl, zipPath, progress, cancellationToken)
+                .ConfigureAwait(false);
+            progress?.Report(("正在解压并检测 FFmpeg...", 80));
+            using var archive = ZipFile.OpenRead(zipPath);
+            var tools = new[] { "ffmpeg.exe", "ffprobe.exe" };
+            foreach (var name in tools)
             {
-                await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), cancellationToken);
-                totalRead += bytesRead;
+                var entry = archive.Entries.FirstOrDefault(e => e.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                if (entry == null || entry.Length == 0)
+                    throw new InvalidDataException($"FFmpeg 安装包缺少有效的 {name}");
 
-                if (totalBytes > 0)
+                var stagedFile = Path.Combine(stage.FullName, name);
+                await using (var source = entry.Open())
+                await using (var output = File.Create(stagedFile))
+                    await source.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
+
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(15));
+                try
                 {
-                    var percent = (double)totalRead / totalBytes * 80;
-                    var totalMB = totalBytes / 1024.0 / 1024.0;
-                    var readMB = totalRead / 1024.0 / 1024.0;
-                    progress?.Report((
-                        $"正在下载 FFmpeg... ({readMB:F1}MB / {totalMB:F1}MB)",
-                        percent));
+                    if (await MediaProcess.RunAsync(stagedFile, "-version", timeout.Token).ConfigureAwait(false) != 0)
+                        throw new InvalidOperationException($"{name} 无法在当前系统运行。");
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"检测 {name} 超时。");
                 }
             }
 
-            fileStream.Close();
-
-            progress?.Report(("正在解压 FFmpeg...", 80));
-
-            var extractDir = Path.Combine(AppDataDir, "ffmpeg-extract");
-            if (Directory.Exists(extractDir))
-                Directory.Delete(extractDir, true);
-
-            ZipFile.ExtractToDirectory(zipPath, extractDir);
-
-            progress?.Report(("正在安装 FFmpeg...", 90));
-
-            var binDir = Directory.GetDirectories(extractDir, "bin", SearchOption.AllDirectories)
-                .FirstOrDefault();
-
-            string? ffmpegSrc;
-            string? ffprobeSrc;
-
-            if (binDir != null)
-            {
-                // BtbN layout: <root>/<name>/bin/ffmpeg.exe
-                ffmpegSrc  = Path.Combine(binDir, "ffmpeg.exe");
-                ffprobeSrc = Path.Combine(binDir, "ffprobe.exe");
-            }
-            else
-            {
-                // gyan.dev layout: <root>/<name>/ffmpeg.exe  (no bin sub-dir)
-                ffmpegSrc = Directory.GetFiles(extractDir, "ffmpeg.exe", SearchOption.AllDirectories)
-                    .FirstOrDefault();
-                ffprobeSrc = Directory.GetFiles(extractDir, "ffprobe.exe", SearchOption.AllDirectories)
-                    .FirstOrDefault();
-            }
-
-            if (ffmpegSrc != null && File.Exists(ffmpegSrc))
-                File.Copy(ffmpegSrc, FFmpegExePath, true);
-            if (ffprobeSrc != null && File.Exists(ffprobeSrc))
-                File.Copy(ffprobeSrc, FFprobeExePath, true);
-
-            // Validate both executables were installed
-            if (!File.Exists(FFmpegExePath) || !File.Exists(FFprobeExePath))
-                throw new InvalidOperationException(
-                    "FFmpeg 安装不完整：" +
-                    (!File.Exists(FFmpegExePath) ? "缺少 ffmpeg.exe " : "") +
-                    (!File.Exists(FFprobeExePath) ? "缺少 ffprobe.exe" : ""));
-
-            if (Directory.Exists(extractDir))
-                Directory.Delete(extractDir, true);
-
-            // Add FFmpegDir to the user's PATH environment variable
-            AddToUserPath(FFmpegDir);
-
+            progress?.Report(("正在安装 FFmpeg...", 95));
+            cancellationToken.ThrowIfCancellationRequested();
+            InstallTools(stage.FullName);
             progress?.Report(("FFmpeg 安装完成！", 100));
         }
         finally
         {
-            if (File.Exists(zipPath))
+            try { stage.Delete(recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static async Task DownloadAsync(
+        string url, string zipPath, IProgress<(string message, double percent)>? progress,
+        CancellationToken cancellationToken)
+    {
+        using var client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(30));
+        var token = timeout.Token;
+        try
+        {
+            using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token)
+                .ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            var length = response.Content.Headers.ContentLength;
+            await using var input = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            await using var output = File.Create(zipPath);
+            var buffer = new byte[81920];
+            long total = 0;
+            var update = Stopwatch.StartNew();
+            int read;
+            while ((read = await input.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
             {
-                try { File.Delete(zipPath); }
-                catch { /* ignored */ }
+                await output.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                total += read;
+                if (update.ElapsedMilliseconds < 100) continue;
+                update.Restart();
+                var size = length > 0 ? $" / {length / 1048576.0:F1} MB" : "";
+                progress?.Report(($"正在下载 FFmpeg... ({total / 1048576.0:F1} MB{size})",
+                    length > 0 ? total * 80.0 / length.Value : 0));
             }
+
+            if (length.HasValue && total != length)
+                throw new InvalidDataException("FFmpeg 下载不完整，请重试。");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("下载 FFmpeg 超时，请重试。");
+        }
+    }
+
+    private static void InstallTools(string stage)
+    {
+        Directory.CreateDirectory(FFmpegDir);
+        // Serialize installs across application instances. Keep unrelated files in this directory.
+        using var installLock = new FileStream(Path.Combine(FFmpegDir, ".install.lock"),
+            FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+        var backup = Path.Combine(FFmpegDir, $"ffmpeg-{Guid.NewGuid():N}.bak");
+        var ffmpeg = Path.Combine(stage, "ffmpeg.exe");
+        var hadOriginal = File.Exists(FFmpegExePath);
+        if (hadOriginal) File.Replace(ffmpeg, FFmpegExePath, backup);
+        else File.Move(ffmpeg, FFmpegExePath);
+        try
+        {
+            File.Move(Path.Combine(stage, "ffprobe.exe"), FFprobeExePath, overwrite: true);
+        }
+        catch
+        {
+            if (hadOriginal) File.Move(backup, FFmpegExePath, overwrite: true);
+            else File.Delete(FFmpegExePath);
+            throw;
+        }
+
+        if (hadOriginal)
+        {
+            try { File.Delete(backup); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
     }
 
@@ -208,19 +205,21 @@ public static class FFmpegHelper
         string filePath,
         CancellationToken cancellationToken = default)
     {
-        var ffprobe = FindFFprobe() ?? FFprobeExePath;
+        var ffprobe = FindFFprobe() ?? throw new InvalidOperationException("未找到 FFprobe。");
         var args = "-v error -show_entries "
-                   + "format=duration:stream=codec_type,codec_name,profile,sample_rate,channels,duration"
+                   + "format=duration,format_name:stream=codec_type,codec_name,width,height,pix_fmt,profile,sample_rate,channels,duration"
                    + ":stream_disposition=attached_pic "
                    + $"-of json \"{filePath}\"";
 
-        var (exitCode, stdout, _) = await RunCaptureAsync(ffprobe, args, cancellationToken);
-        if (exitCode != 0 || string.IsNullOrWhiteSpace(stdout))
+        var stdout = new StringBuilder();
+        var exitCode = await MediaProcess.RunAsync(ffprobe, args, cancellationToken,
+            stdout: line => stdout.AppendLine(line)).ConfigureAwait(false);
+        if (exitCode != 0 || stdout.Length == 0)
             return null;
 
         try
         {
-            return ParseProbeJson(stdout);
+            return ParseProbeJson(stdout.ToString());
         }
         catch (JsonException)
         {
@@ -233,7 +232,8 @@ public static class FFmpegHelper
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
 
-        string? videoCodec = null;
+        string? videoCodec = null, pixelFormat = null;
+        int width = 0, height = 0;
         double? videoDuration = null;
         AudioStreamInfo? audio = null;
         double? audioDuration = null;
@@ -251,6 +251,9 @@ public static class FFmpegHelper
                 {
                     videoCodec = ReadString(s, "codec_name");
                     videoDuration = duration;
+                    width = (int)(ReadDouble(s, "width") ?? 0);
+                    height = (int)(ReadDouble(s, "height") ?? 0);
+                    pixelFormat = ReadString(s, "pix_fmt");
                 }
                 else if (type == "audio" && audio == null)
                 {
@@ -265,15 +268,22 @@ public static class FFmpegHelper
         }
 
         double formatDuration = 0;
+        string? formatName = null;
         if (root.TryGetProperty("format", out var format))
+        {
             formatDuration = ReadDouble(format, "duration") ?? 0;
+            formatName = ReadString(format, "format_name");
+        }
 
         return new MediaInfo(
             VideoCodec: string.IsNullOrEmpty(videoCodec) ? null : videoCodec,
             VideoDuration: videoDuration,
             Audio: audio,
             AudioDuration: audioDuration,
-            Duration: formatDuration > 0 ? formatDuration : maxStreamDuration);
+            Duration: formatDuration > 0 ? formatDuration : maxStreamDuration)
+        {
+            Width = width, Height = height, PixelFormat = pixelFormat, FormatName = formatName
+        };
     }
 
     private static bool IsAttachedPicture(JsonElement stream) =>
@@ -288,9 +298,10 @@ public static class FFmpegHelper
     private static double? ReadDouble(JsonElement e, string name)
     {
         if (!e.TryGetProperty(name, out var v)) return null;
-        if (v.ValueKind == JsonValueKind.Number) return v.GetDouble();
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var number) && double.IsFinite(number))
+            return number;
         if (v.ValueKind == JsonValueKind.String &&
-            double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+            double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) && double.IsFinite(d))
             return d;
         return null;
     }
@@ -302,61 +313,32 @@ public static class FFmpegHelper
     /// episode, so inspecting it with ffprobe says nothing about the remaining ones.
     /// Passing requires exit code 0 and a completely empty stderr at <c>-v error</c>.
     /// </summary>
-    public static async Task<AudioVerifyResult> VerifyAudioDecodeAsync(
+    public static Task<AudioVerifyResult> VerifyAudioDecodeAsync(
         string ffmpegPath,
         string filePath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        VerifyTracksAsync(ffmpegPath, filePath, "-vn -map 0:a:0", cancellationToken);
+
+    // Reading the video packets in the same pass catches truncated fast-start MP4 files.
+    // The video stays compressed. Only the audio is decoded.
+    internal static Task<AudioVerifyResult> VerifyMediaAsync(
+        string ffmpegPath, string filePath, CancellationToken cancellationToken) =>
+        VerifyTracksAsync(ffmpegPath, filePath, "-map 0:V:0 -c:v copy -map 0:a:0?", cancellationToken);
+
+    private static async Task<AudioVerifyResult> VerifyTracksAsync(
+        string ffmpegPath, string filePath, string mapping, CancellationToken cancellationToken)
     {
-        var args = $"-hide_banner -nostdin -v error -i \"{filePath}\" -vn -sn -dn -map 0:a:0 -f null -";
-        var (exitCode, _, stderr) = await RunCaptureAsync(ffmpegPath, args, cancellationToken);
-
-        var lines = stderr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return new AudioVerifyResult(
-            Ok: exitCode == 0 && lines.Length == 0,
-            ExitCode: exitCode,
-            ErrorLines: lines.Length,
-            FirstError: lines.Length > 0 ? lines[0] : "");
+        var args = $"-hide_banner -nostdin -v error -xerror -i \"{filePath}\" -sn -dn {mapping} -f null -";
+        var count = 0;
+        string? first = null;
+        var exitCode = await MediaProcess.RunAsync(ffmpegPath, args, cancellationToken, stderr: line =>
+        {
+            if (string.IsNullOrWhiteSpace(line)) return;
+            count++;
+            first ??= line.Trim();
+        }).ConfigureAwait(false);
+        return new AudioVerifyResult(exitCode == 0 && count == 0, exitCode, count, first ?? "");
     }
-
-    /// <summary>
-    /// Runs a console tool to completion, capturing stdout and stderr concurrently
-    /// (so neither pipe can fill up and block the process). Kills the process on cancellation.
-    /// </summary>
-    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunCaptureAsync(
-        string exe,
-        string arguments,
-        CancellationToken cancellationToken)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = exe,
-            Arguments = arguments,
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8
-        };
-
-        using var proc = Process.Start(psi)
-            ?? throw new InvalidOperationException($"无法启动进程: {exe}");
-
-        try
-        {
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(cancellationToken);
-            var stderrTask = proc.StandardError.ReadToEndAsync(cancellationToken);
-            await proc.WaitForExitAsync(cancellationToken);
-            return (proc.ExitCode, await stdoutTask, await stderrTask);
-        }
-        catch (OperationCanceledException)
-        {
-            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-            throw;
-        }
-    }
-
 
     /// <summary>
     /// Returns the appropriate MP4-to-Annex-B bitstream filter name for the given video codec,
@@ -368,62 +350,6 @@ public static class FFmpegHelper
         "hevc" or "h265" => "hevc_mp4toannexb",
         _ => null
     };
-
-    /// <summary>
-    /// Adds <paramref name="directory"/> to the current user's PATH environment variable
-    /// (HKCU) if it is not already present. This does not require administrator privileges.
-    /// </summary>
-    private static void AddToUserPath(string directory)
-    {
-        const string key = "PATH";
-        var current = Environment.GetEnvironmentVariable(key, EnvironmentVariableTarget.User) ?? string.Empty;
-
-        // Normalise for comparison
-        var entries = current.Split(';', StringSplitOptions.RemoveEmptyEntries);
-        if (entries.Any(e => string.Equals(e.Trim(), directory, StringComparison.OrdinalIgnoreCase)))
-            return; // already present
-
-        var updated = current.TrimEnd(';') + ";" + directory;
-        Environment.SetEnvironmentVariable(key, updated, EnvironmentVariableTarget.User);
-
-        // Also update the current process so ffmpeg is usable immediately
-        var processPath = Environment.GetEnvironmentVariable(key, EnvironmentVariableTarget.Process) ?? string.Empty;
-        if (!processPath.Split(';', StringSplitOptions.RemoveEmptyEntries)
-                .Any(e => string.Equals(e.Trim(), directory, StringComparison.OrdinalIgnoreCase)))
-        {
-            Environment.SetEnvironmentVariable(key,
-                processPath.TrimEnd(';') + ";" + directory,
-                EnvironmentVariableTarget.Process);
-        }
-    }
-
-    private static bool IsInPath(string command)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = command,
-                Arguments = "-version",
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using var proc = Process.Start(psi);
-            if (proc != null)
-            {
-                proc.WaitForExit(5000);
-                return proc.ExitCode == 0;
-            }
-        }
-        catch
-        {
-            /* not found in PATH */
-        }
-
-        return false;
-    }
 }
 
 /// <summary>
@@ -446,7 +372,13 @@ public record MediaInfo(
     double? VideoDuration,
     AudioStreamInfo? Audio,
     double? AudioDuration,
-    double Duration);
+    double Duration)
+{
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public string? PixelFormat { get; init; }
+    public string? FormatName { get; init; }
+}
 
-/// <summary>Outcome of a full audio decode pass over a merged file.</summary>
+/// <summary>Outcome of checking the selected tracks with FFmpeg.</summary>
 public record AudioVerifyResult(bool Ok, int ExitCode, int ErrorLines, string FirstError);

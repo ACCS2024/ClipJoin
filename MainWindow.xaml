@@ -1,93 +1,42 @@
-﻿<Window x:Class="ClipJoin.MainWindow"
+<Window x:Class="ClipJoin.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
-        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        xmlns:local="clr-namespace:ClipJoin"
-        mc:Ignorable="d"
-        Title="ClipJoin - 短剧视频合并工具"
-        Height="720" Width="920"
-        MinHeight="600" MinWidth="700"
-        WindowStartupLocation="CenterScreen"
-        Background="#F0F2F5"
-        AllowDrop="True"
-        Drop="Window_Drop"
-        DragOver="Window_DragOver">
-
+        Title="ClipJoin · 批量视频合并" Height="680" Width="900"
+        MinHeight="550" MinWidth="680" WindowStartupLocation="CenterScreen"
+        MaxHeight="{Binding Source={x:Static SystemParameters.WorkArea}, Path=Height}"
+        Background="#F0F2F5" Foreground="#192538" FontSize="13"
+        AllowDrop="True" PreviewDrop="Window_Drop" PreviewDragOver="Window_DragOver"
+        Closing="Window_Closing">
     <Window.Resources>
-        <!-- Shared button style -->
-        <Style x:Key="PrimaryButton" TargetType="Button">
-            <Setter Property="Background" Value="#1677FF"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="FontSize" Value="14"/>
-            <Setter Property="Padding" Value="20,8"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}"
-                                CornerRadius="4"
-                                Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter Property="Background" Value="#4096FF"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter Property="Background" Value="#A0C4FF"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="SecondaryButton" TargetType="Button">
-            <Setter Property="Background" Value="White"/>
-            <Setter Property="Foreground" Value="#333"/>
-            <Setter Property="FontSize" Value="13"/>
-            <Setter Property="Padding" Value="12,6"/>
-            <Setter Property="BorderBrush" Value="#D9D9D9"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="4"
-                                Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter Property="BorderBrush" Value="#1677FF"/>
-                                <Setter Property="Foreground" Value="#1677FF"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter Property="Foreground" Value="#BBB"/>
-                                <Setter Property="BorderBrush" Value="#EEE"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="CardBorder" TargetType="Border">
-            <Setter Property="Background" Value="White"/>
-            <Setter Property="BorderBrush" Value="#E8E8E8"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="CornerRadius" Value="8"/>
-            <Setter Property="Padding" Value="16"/>
-            <Setter Property="Margin" Value="0,0,0,12"/>
-        </Style>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="DialogStyles.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+            <Style x:Key="Card" TargetType="Border">
+                <Setter Property="Background" Value="White"/>
+                <Setter Property="BorderBrush" Value="#DFE4EB"/>
+                <Setter Property="BorderThickness" Value="1"/>
+                <Setter Property="CornerRadius" Value="8"/>
+                <Setter Property="Padding" Value="16,14"/>
+            </Style>
+            <Style TargetType="TextBox">
+                <Setter Property="BorderBrush" Value="#C5CBD3"/>
+                <Setter Property="VerticalContentAlignment" Value="Center"/>
+                <Setter Property="Padding" Value="8,6"/>
+            </Style>
+            <Style x:Key="CompactButton" TargetType="Button" BasedOn="{StaticResource DialogButton}">
+                <Setter Property="Padding" Value="12,7"/>
+            </Style>
+            <Style x:Key="Hint" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="Foreground" Value="#526176"/>
+                <Setter Property="VerticalAlignment" Value="Center"/>
+                <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+            </Style>
+        </ResourceDictionary>
     </Window.Resources>
 
-    <Grid Margin="24">
+    <Grid Margin="22,18">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -98,212 +47,130 @@
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Header -->
-        <StackPanel Grid.Row="0" Margin="0,0,0,16">
-            <TextBlock Text="ClipJoin" FontSize="28" FontWeight="Bold" Foreground="#1A1A1A"/>
-            <TextBlock Text="短剧视频合并工具 · 效率模式（直接拼接不转码）" FontSize="13" Foreground="#8C8C8C" Margin="0,4,0,0"/>
-        </StackPanel>
-
-        <!-- FFmpeg Status -->
-        <Grid Grid.Row="1" Margin="0,0,0,12">
-            <!-- Warning state -->
-            <Border x:Name="FFmpegWarningBorder" Visibility="Collapsed"
-                    Background="#FFFBE6" BorderBrush="#FFE58F" BorderThickness="1"
-                    CornerRadius="6" Padding="12,10">
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <TextBlock Text="⚠" FontSize="16" Foreground="#FAAD14" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                        <TextBlock x:Name="FFmpegStatusText" Text="未检测到 FFmpeg 环境"
-                                   VerticalAlignment="Center" FontSize="13" Foreground="#614700"/>
-                    </StackPanel>
-                    <Button x:Name="InstallFFmpegBtn" Grid.Column="1"
-                            Content="自动安装 FFmpeg" Style="{StaticResource PrimaryButton}"
-                            FontSize="12" Padding="14,5"
-                            Click="InstallFFmpeg_Click"/>
-                </Grid>
-            </Border>
-            <!-- OK state -->
-            <Border x:Name="FFmpegOkBorder" Visibility="Collapsed"
-                    Background="#F6FFED" BorderBrush="#B7EB8F" BorderThickness="1"
-                    CornerRadius="6" Padding="12,10">
-                <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✅" FontSize="14" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                    <TextBlock Text="FFmpeg 已就绪" FontSize="13" Foreground="#135200" VerticalAlignment="Center"/>
-                </StackPanel>
-            </Border>
-        </Grid>
-
-        <!-- Folder Selection Card -->
-        <Border Grid.Row="2" Style="{StaticResource CardBorder}">
-            <StackPanel>
-                <!-- Input folder -->
-                <TextBlock Text="输入文件夹" FontSize="13" FontWeight="SemiBold" Foreground="#333" Margin="0,0,0,6"/>
-                <Grid Margin="0,0,0,12">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBox x:Name="InputPathTextBox" FontSize="13" Padding="8,7"
-                             BorderBrush="#D9D9D9" BorderThickness="1"
-                             VerticalContentAlignment="Center"
-                             AllowDrop="True" Drop="InputPath_Drop" DragOver="InputPath_DragOver"
-                             TextChanged="InputPathTextBox_TextChanged"/>
-                    <Button Grid.Column="1" Content="浏览" Style="{StaticResource SecondaryButton}"
-                            Margin="8,0,0,0" Click="BrowseInput_Click"/>
-                </Grid>
-
-                <!-- Output folder -->
-                <TextBlock Text="输出文件夹" FontSize="13" FontWeight="SemiBold" Foreground="#333" Margin="0,0,0,6"/>
-                <Grid Margin="0,0,0,4">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBox x:Name="OutputPathTextBox" FontSize="13" Padding="8,7"
-                             BorderBrush="#D9D9D9" BorderThickness="1"
-                             VerticalContentAlignment="Center"
-                             AllowDrop="True" Drop="OutputPath_Drop" DragOver="OutputPath_DragOver"/>
-                    <Button Grid.Column="1" Content="浏览" Style="{StaticResource SecondaryButton}"
-                            Margin="8,0,0,0" Click="BrowseOutput_Click"/>
-                </Grid>
-                <TextBlock Text="💡 留空则自动输出到同级目录（例如：D:\视频 → D:\视频_out）"
-                           FontSize="11" Foreground="#8C8C8C" Margin="0,2,0,0"/>
+        <DockPanel Margin="0,0,0,14">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock x:Name="ToolsStatus" Text="FFmpeg 已就绪" Foreground="#19734A" VerticalAlignment="Center" Margin="8,0,16,0"/>
+                <Button x:Name="SettingsBtn" Content="设置" Style="{StaticResource CompactButton}" Click="Settings_Click"
+                        ToolTip="设置封面压缩、输出冲突、AI 排序和 FFmpeg"/>
             </StackPanel>
+            <StackPanel>
+                <TextBlock Text="ClipJoin" FontSize="26" FontWeight="Bold"/>
+                <TextBlock Text="按顺序将分集视频合并为 MP4，保留原视频编码，按需统一音频。"
+                           TextWrapping="Wrap" Foreground="#526176" Margin="0,3,0,0"/>
+            </StackPanel>
+        </DockPanel>
+
+        <Border Grid.Row="1" x:Name="FFmpegWarningBorder" Visibility="Collapsed"
+                Background="#FFF8E2" BorderBrush="#EBD89C" BorderThickness="1" CornerRadius="6"
+                Padding="12,5" Margin="0,0,0,10">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" x:Name="InstallFFmpegBtn" Content="自动安装 FFmpeg"
+                        Style="{StaticResource CompactButton}" Click="InstallFFmpeg_Click"/>
+                <TextBlock x:Name="FFmpegStatusText" VerticalAlignment="Center" Foreground="#725300" TextWrapping="Wrap"/>
+            </DockPanel>
         </Border>
 
-        <!-- Action Buttons -->
-        <Grid Grid.Row="3" Margin="0,0,0,12">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-
-            <StackPanel Orientation="Horizontal">
-                <Button x:Name="StartBtn" Content="🚀 开始合并" Style="{StaticResource PrimaryButton}"
-                        FontSize="16" Padding="28,10"
-                        Click="Start_Click"/>
-                <Button x:Name="CancelBtn" Content="⏹ 取消" Style="{StaticResource SecondaryButton}"
-                        FontSize="14" Padding="18,8" Margin="12,0,0,0"
-                        IsEnabled="False" Click="Cancel_Click"/>
-                <Button x:Name="OpenOutputBtn" Content="📂 打开输出目录" Style="{StaticResource SecondaryButton}"
-                        FontSize="13" Padding="14,8" Margin="12,0,0,0"
-                        Visibility="Collapsed" Click="OpenOutput_Click"/>
-
-                <!-- Sort buttons -->
-                <Border Width="1" Background="#E8E8E8" Margin="16,2,16,2"/>
-                <Button x:Name="AiSortBtn" Content="🤖 AI 排序" Style="{StaticResource SecondaryButton}"
-                        FontSize="13" Padding="14,8"
-                        Click="AiSort_Click" ToolTip="使用 AI 智能排序视频文件（需先配置 API）"/>
-                <Button x:Name="ManualSortBtn" Content="✋ 手动排序" Style="{StaticResource SecondaryButton}"
-                        FontSize="13" Padding="14,8" Margin="8,0,0,0"
-                        Click="ManualSort_Click" ToolTip="手动调整文件播放顺序"/>
-            </StackPanel>
-
-            <StackPanel Grid.Column="1" Orientation="Horizontal">
-                <Button Content="📋 导出日志" Style="{StaticResource SecondaryButton}"
-                        FontSize="12" Padding="10,6"
-                        Click="ExportLog_Click" ToolTip="导出 AI 错误日志"/>
-                <Button Content="⚙ 设置" Style="{StaticResource SecondaryButton}"
-                        FontSize="12" Padding="10,6" Margin="6,0,0,0"
-                        Click="Settings_Click" ToolTip="配置 AI 排序 API"/>
-            </StackPanel>
-        </Grid>
-
-        <!-- Progress Section -->
-        <Border Grid.Row="4" x:Name="ProgressSection" Visibility="Collapsed"
-                Style="{StaticResource CardBorder}">
-            <StackPanel>
-                <TextBlock x:Name="StatusText" FontSize="15" FontWeight="SemiBold"
-                           Foreground="#1A1A1A" Margin="0,0,0,4"/>
-                <TextBlock x:Name="CurrentTaskText" FontSize="12"
-                           Foreground="#8C8C8C" Margin="0,0,0,10"/>
-
-                <!-- Folder progress -->
-                <Grid Margin="0,0,0,4">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text="当前任务" FontSize="12" Foreground="#595959" VerticalAlignment="Center"/>
-                    <ProgressBar Grid.Column="1" x:Name="FolderProgressBar" Height="16"
-                                 Maximum="100" Value="0" Margin="10,0"
-                                 Foreground="#1677FF" Background="#F0F0F0"/>
-                    <TextBlock x:Name="FolderPercentText" Grid.Column="2" FontSize="12"
-                               Foreground="#595959" VerticalAlignment="Center" MinWidth="40"
-                               TextAlignment="Right" Text="0%"/>
-                </Grid>
-
-                <!-- Total progress -->
-                <Grid Margin="0,6,0,0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text="总  进  度" FontSize="12" Foreground="#595959" VerticalAlignment="Center"/>
-                    <ProgressBar Grid.Column="1" x:Name="TotalProgressBar" Height="16"
-                                 Maximum="100" Value="0" Margin="10,0"
-                                 Foreground="#52C41A" Background="#F0F0F0"/>
-                    <TextBlock x:Name="TotalPercentText" Grid.Column="2" FontSize="12"
-                               Foreground="#595959" VerticalAlignment="Center" MinWidth="40"
-                               TextAlignment="Right" Text="0%"/>
-                </Grid>
-
-                <!-- Time info -->
-                <Grid Margin="0,10,0,0">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="*"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock x:Name="ElapsedTimeText" FontSize="12" Foreground="#8C8C8C"
-                               Text="已用时: 00:00"/>
-                    <TextBlock x:Name="RemainingTimeText" Grid.Column="1" FontSize="12"
-                               Foreground="#8C8C8C" HorizontalAlignment="Right"
-                               Text="预计剩余: --"/>
-                </Grid>
-            </StackPanel>
-        </Border>
-
-        <!-- Log area -->
-        <Border Grid.Row="5" Background="White" BorderBrush="#E8E8E8"
-                BorderThickness="1" CornerRadius="8">
+        <Border Grid.Row="2" x:Name="PathPanel" Style="{StaticResource Card}">
             <Grid>
-                <RichTextBox x:Name="LogTextBox" IsReadOnly="True"
-                             VerticalScrollBarVisibility="Auto"
-                             FontFamily="Consolas, Microsoft YaHei" FontSize="12"
-                             Background="Transparent" BorderThickness="0" Padding="12"
-                             Foreground="#434343"
-                             IsDocumentEnabled="False"
-                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                    <RichTextBox.Document>
-                        <FlowDocument PageWidth="9999"/>
-                    </RichTextBox.Document>
-                </RichTextBox>
-                <!-- Placeholder when empty -->
-                <TextBlock x:Name="LogPlaceholder"
-                           Text="日志输出区域 · 拖放文件夹到窗口可快速设置输入路径"
-                           FontSize="12" Foreground="#BFBFBF"
-                           HorizontalAlignment="Center" VerticalAlignment="Center"
-                           IsHitTestVisible="False"/>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <Label Content="输入文件夹" Target="{Binding ElementName=InputPathTextBox}" FontWeight="SemiBold"
+                       VerticalAlignment="Center" Padding="0,0,14,0"/>
+                <TextBox Grid.Column="1" x:Name="InputPathTextBox" AutomationProperties.Name="输入文件夹"
+                         TextChanged="InputPathTextBox_TextChanged" ToolTip="也可拖入文件夹或其中一个视频"/>
+                <Button Grid.Column="2" Content="浏览" Style="{StaticResource CompactButton}"
+                        AutomationProperties.Name="浏览输入目录" Margin="8,0,0,0" Click="BrowseInput_Click"/>
+                <Label Grid.Row="1" Content="输出文件夹" Target="{Binding ElementName=OutputPathTextBox}" FontWeight="SemiBold"
+                       VerticalAlignment="Center" Padding="0,0,14,0" Margin="0,8,0,0"/>
+                <TextBox Grid.Row="1" Grid.Column="1" x:Name="OutputPathTextBox" Margin="0,8,0,0"
+                         AutomationProperties.Name="输出文件夹" ToolTip="留空时自动生成同级目录"/>
+                <Button Grid.Row="1" Grid.Column="2" Content="浏览" Style="{StaticResource CompactButton}"
+                        AutomationProperties.Name="浏览输出目录" Margin="8,8,0,0" Click="BrowseOutput_Click"/>
+                <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,8,0,0" Style="{StaticResource Hint}"
+                           Text="留空时自动生成同级目录，例如「短剧_out」。每个含视频的一级子目录单独合并。"/>
             </Grid>
         </Border>
 
-        <!-- Footer status -->
-        <Grid Grid.Row="6" Margin="0,8,0,0">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-            <TextBlock x:Name="FooterText" Text="就绪" FontSize="11" Foreground="#BFBFBF"
-                       VerticalAlignment="Center"/>
-            <TextBlock Grid.Column="1" FontSize="11" Foreground="#BFBFBF" VerticalAlignment="Center">
-                <Run Text="ClipJoin v1.0"/>
-            </TextBlock>
-        </Grid>
+        <DockPanel Grid.Row="3" Margin="0,10">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button x:Name="CancelBtn" Content="取消" Style="{StaticResource CompactButton}"
+                        IsEnabled="False" Click="Cancel_Click" Margin="8,0"/>
+                <Button x:Name="StartBtn" Content="开始合并" Style="{StaticResource PrimaryDialogButton}"
+                        FontSize="14" FontWeight="SemiBold" Click="Start_Click"/>
+            </StackPanel>
+            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                <Button x:Name="ManualSortBtn" Content="手动排序" Style="{StaticResource CompactButton}"
+                        Click="ManualSort_Click" ToolTip="查看或调整播放顺序"/>
+                <Button x:Name="AiSortBtn" Content="AI 排序" Style="{StaticResource CompactButton}" Margin="6,0,12,0"
+                        Click="AiSort_Click" ToolTip="将文件名发送给已配置的 AI 服务来判断播放顺序"/>
+            </StackPanel>
+            <TextBlock x:Name="OrderLabel" Text="自然排序" Style="{StaticResource Hint}"/>
+        </DockPanel>
+
+        <Border Grid.Row="4" x:Name="ProgressSection" Visibility="Collapsed" Style="{StaticResource Card}" Margin="0,0,0,12">
+            <StackPanel>
+                <DockPanel Margin="0,0,0,4">
+                    <TextBlock x:Name="TimeText" DockPanel.Dock="Right" Style="{StaticResource Hint}" Margin="10,0,0,0"/>
+                    <TextBlock x:Name="StatusText" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis"/>
+                </DockPanel>
+                <TextBlock x:Name="CurrentTaskText" Style="{StaticResource Hint}" Margin="0,0,0,6"/>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="46"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="当前任务" Style="{StaticResource Hint}"/>
+                    <ProgressBar Grid.Column="1" x:Name="FolderProgressBar" Height="10" Maximum="100" Margin="12,0,0,0"
+                                 AutomationProperties.Name="当前任务进度" Foreground="#1261CE" Background="#EEF1F5"/>
+                    <TextBlock x:Name="FolderPercentText" Grid.Column="2" Style="{StaticResource Hint}" TextAlignment="Right"/>
+                    <TextBlock Grid.Row="1" Text="总进度" Style="{StaticResource Hint}" Margin="0,5,0,0"/>
+                    <ProgressBar Grid.Row="1" Grid.Column="1" x:Name="TotalProgressBar" Height="10" Maximum="100"
+                                 Margin="12,5,0,0" AutomationProperties.Name="总进度" Foreground="#228257" Background="#EEF1F5"/>
+                    <TextBlock x:Name="TotalPercentText" Grid.Row="1" Grid.Column="2" Style="{StaticResource Hint}"
+                               Margin="0,5,0,0" TextAlignment="Right"/>
+                </Grid>
+            </StackPanel>
+        </Border>
+
+        <Border Grid.Row="5" Style="{StaticResource Card}" Padding="14,8,10,10">
+            <DockPanel>
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,5">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <Button x:Name="ExportBtn" Content="导出 AI 错误日志" Style="{StaticResource CompactButton}"
+                                FontSize="12" Padding="9,4" Click="ExportLog_Click"/>
+                        <Button x:Name="OpenOutputBtn" Content="打开输出目录" Style="{StaticResource CompactButton}"
+                                FontSize="12" Padding="9,4" Visibility="Collapsed" Margin="6,0,0,0" Click="OpenOutput_Click"/>
+                    </StackPanel>
+                    <TextBlock Text="运行日志" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                </DockPanel>
+                <Grid>
+                    <RichTextBox x:Name="LogTextBox" IsReadOnly="True" IsUndoEnabled="False"
+                                 AutomationProperties.Name="运行日志" VerticalScrollBarVisibility="Auto"
+                                 FontFamily="Consolas, Microsoft YaHei" FontSize="12" BorderThickness="0"
+                                 Foreground="#39465B" Background="Transparent"/>
+                    <TextBlock x:Name="LogPlaceholder" Text="拖入文件夹，或点击「浏览」选择视频所在目录"
+                               Style="{StaticResource Hint}" HorizontalAlignment="Center" IsHitTestVisible="False"/>
+                </Grid>
+            </DockPanel>
+        </Border>
+
+        <DockPanel Grid.Row="6" Margin="0,10,0,0">
+            <TextBlock x:Name="VersionText" DockPanel.Dock="Right" Style="{StaticResource Hint}" Margin="14,0,0,0"/>
+            <TextBlock x:Name="CoverStatus" DockPanel.Dock="Right" Style="{StaticResource Hint}" Margin="14,0,0,0"/>
+            <TextBlock x:Name="FooterText" Text="就绪" Style="{StaticResource Hint}" AutomationProperties.LiveSetting="Polite"/>
+        </DockPanel>
     </Grid>
 </Window>

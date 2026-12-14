@@ -35,8 +35,8 @@ public sealed record AudioTarget(int SampleRate, int Channels)
 /// channel layout into that track yields data that cannot be decoded with the declared
 /// parameters – the container looks fine but the audio is garbage or silent.
 ///
-/// Strategy ("normalise the minority"): if every episode already shares identical audio
-/// parameters, copy everything (lossless, fastest). Otherwise pick the dominant AAC-LC format
+/// If every episode shares identical, muxable audio parameters, copy everything.
+/// Otherwise pick the dominant AAC-LC format
 /// as the target, copy the episodes that already match it and re-encode only the outliers.
 /// </summary>
 public sealed class AudioPlan
@@ -76,7 +76,10 @@ public sealed class AudioPlan
         }
 
         var homogeneous = present.Count == audios.Count && present.Distinct().Count() == 1;
-        if (homogeneous && !forceTranscodeAll)
+        // TS silently maps certain codecs (e.g. PCM in a MOV) to private data. They can
+        // disappear before the final remux even with a zero exit status.
+        var canCopy = present[0].CodecName.ToLowerInvariant() is "aac" or "mp3" or "ac3" or "eac3";
+        if (homogeneous && canCopy && !forceTranscodeAll)
         {
             return new AudioPlan(
                 audios.Select(_ => AudioAction.Copy).ToList(),
@@ -100,9 +103,10 @@ public sealed class AudioPlan
             .OrderByDescending(g => g.Count())
             .Select(g => $"{g.Key} ×{g.Count()}"));
 
+        var reason = homogeneous ? "音频格式不适合直接封装" : "检测到音频参数不一致";
         var summary = forceTranscodeAll
             ? $"安全模式：全部 {audios.Count} 集音频统一重编码为 {target}（原分布：{distribution}）"
-            : $"检测到音频参数不一致（{distribution}），统一为 {target}："
+            : $"{reason}（{distribution}），统一为 {target}："
               + $"{actions.Count(x => x == AudioAction.Copy)} 集无损拷贝，"
               + $"{actions.Count(x => x == AudioAction.Transcode)} 集重编码"
               + (actions.Contains(AudioAction.Silence)
@@ -119,11 +123,11 @@ public sealed class AudioPlan
     /// </summary>
     private static AudioTarget PickTarget(IReadOnlyList<AudioStreamInfo> present)
     {
-        var lc = present.Where(a => a.IsAacLc && a.SampleRate > 0 && a.Channels > 0).ToList();
+        var lc = present.Where(a => a.IsAacLc && a.SampleRate > 0 && a.Channels is 1 or 2).ToList();
         if (lc.Count > 0)
         {
             var best = lc
-                .GroupBy(a => (Rate: a.SampleRate, Ch: Math.Min(a.Channels, 2)))
+                .GroupBy(a => (Rate: a.SampleRate, Ch: a.Channels))
                 .OrderByDescending(g => g.Count())
                 .ThenByDescending(g => g.Key.Rate)
                 .ThenByDescending(g => g.Key.Ch)
@@ -132,7 +136,7 @@ public sealed class AudioPlan
         }
 
         var rate = present
-            .Where(a => a.SampleRate > 0)
+            .Where(a => a.SampleRate is 44100 or 48000 or 64000 or 88200 or 96000)
             .GroupBy(a => a.SampleRate)
             .OrderByDescending(g => g.Count())
             .ThenByDescending(g => g.Key)

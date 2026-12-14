@@ -6,11 +6,18 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Description>ClipJoin 是一款 Windows 批量视频合并工具，支持自然排序、手动排序和可选的 AI 排序，合并时保留原视频编码。</Description>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Services/**;Tests/**</DefaultItemExcludes>
     <!-- 基础版本号，CI 构建时会通过 /p:Version 自动覆盖 -->
     <Version>1.0.0</Version>
     <AssemblyVersion>1.0.0</AssemblyVersion>
     <FileVersion>1.0.0</FileVersion>
     <InformationalVersion>1.0.0</InformationalVersion>
   </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="Services/ClipJoin.Core.csproj" />
+  </ItemGroup>
 
 </Project>

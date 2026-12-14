@@ -1,75 +1,64 @@
-using System.Diagnostics;
 using System.Windows;
 using System.Windows.Media;
 using ClipJoin.Services;
 
-namespace ClipJoin
+namespace ClipJoin;
+
+public partial class MergeResultDialog : Window
 {
-    public partial class MergeResultDialog : Window
+    private readonly string _outputPath;
+
+    public MergeResultDialog(MergeSummary summary, string outputPath)
     {
-        private readonly string _outputPath;
+        InitializeComponent();
+        _outputPath = outputPath;
 
-        public MergeResultDialog(MergeSummary summary, string outputPath)
+        SuccessCount.Text = summary.SucceededCount.ToString();
+        SkipCount.Text = summary.SkippedCount.ToString();
+        FailCount.Text = summary.Failed.Count.ToString();
+        if (summary.HasFailures)
+            FailCount.Foreground = Brushes.Firebrick;
+
+        TitleText.Text = summary switch
         {
-            InitializeComponent();
-            _outputPath = outputPath;
+            { TotalHandled: 0 } => "没有需要处理的任务",
+            { HasFailures: false, SucceededCount: 0 } => "所有任务均已跳过",
+            { HasFailures: false, SkippedCount: > 0 } => "合并完成，部分任务已跳过",
+            { HasFailures: false } => "全部合并完成",
+            { SucceededCount: 0, SkippedCount: 0 } => "所有任务均失败",
+            { SucceededCount: 0 } => "部分任务失败，其余已跳过",
+            _ => "合并结束，部分任务失败"
+        };
 
-            SuccessCount.Text = summary.SucceededCount.ToString();
-            SkipCount.Text    = summary.SkippedCount.ToString();
-            FailCount.Text    = summary.Failed.Count.ToString();
-            Loaded += (_, _) => MaxHeight = SystemParameters.WorkArea.Height * 0.88;
+        var elapsed = VideoMergeService.FormatTimeSpan(summary.TotalElapsed);
+        SubtitleText.Text = $"共 {summary.TotalHandled} 个任务，耗时 {elapsed}";
+        if (summary.Warnings.Count > 0)
+            SubtitleText.Text += $"，有 {summary.Warnings.Count} 条提醒";
 
-            var elapsed = VideoMergeService.FormatTimeSpan(summary.TotalElapsed);
+        if (summary.CompressedCovers > 0)
+            SubtitleText.Text += "\n" + summary.CoverSummary;
 
-            if (summary.IsFullSuccess)
-            {
-                // All good ─────────────────────────────────────────────
-                IconBorder.Background = new SolidColorBrush(Color.FromRgb(0xF6, 0xFF, 0xED));
-                IconText.Text         = "🎉";
-                TitleText.Text        = "全部合并完成！";
-                SubtitleText.Text     = $"共 {summary.SucceededCount} 个任务，耗时 {elapsed}";
-                FailCount.Foreground  = new SolidColorBrush(Color.FromRgb(0x8C, 0x8C, 0x8C));
-                OpenFolderBtn.Visibility = Visibility.Visible;
-            }
-            else if (summary.SucceededCount > 0)
-            {
-                // Partial failure ────────────────────────────────────
-                IconBorder.Background = new SolidColorBrush(Color.FromRgb(0xFF, 0xF7, 0xE6));
-                IconText.Text         = "⚠";
-                TitleText.Text        = $"合并完成（{summary.Failed.Count} 个任务失败）";
-                SubtitleText.Text     = $"成功 {summary.SucceededCount} 个，失败 {summary.Failed.Count} 个，耗时 {elapsed}";
-                OpenFolderBtn.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                // All failed ─────────────────────────────────────────
-                IconBorder.Background = new SolidColorBrush(Color.FromRgb(0xFF, 0xF0, 0xF0));
-                IconText.Text         = "❌";
-                TitleText.Text        = "所有任务失败";
-                SubtitleText.Text     = $"共 {summary.Failed.Count} 个任务均未成功，请查看详情";
-                FailCount.Foreground  = new SolidColorBrush(Color.FromRgb(0xFF, 0x4D, 0x4F));
-            }
-
-            if (summary.HasFailures)
-            {
-                FailedList.ItemsSource = summary.Failed;
-                FailedSection.Visibility = Visibility.Visible;
-            }
-        }
-
-        private void OpenFolderBtn_Click(object sender, RoutedEventArgs e)
+        if (summary.HasFailures || summary.Warnings.Count > 0)
         {
-            try
-            {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName        = _outputPath,
-                    UseShellExecute = true
-                });
-            }
-            catch { /* ignore */ }
+            MinHeight = Math.Min(360, MaxHeight);
+            IconText.Text = "⚠";
+            IconBorder.Background = Brushes.PapayaWhip;
+            var failures = summary.Failed.Select(f => $"【失败】{f.GroupName}\n{f.ErrorMessage}");
+            var warnings = summary.Warnings.Select(message => $"【提醒】{message}");
+            DetailsText.Text = string.Join("\n\n", failures.Concat(warnings));
+            DetailsSection.Visibility = Visibility.Visible;
         }
-
-        private void CloseBtn_Click(object sender, RoutedEventArgs e) => Close();
+        else if (summary.SucceededCount == 0)
+        {
+            IconText.Text = "ℹ";
+            IconBorder.Background = Brushes.AliceBlue;
+        }
+        else
+        {
+            IconText.Text = "✓";
+            IconBorder.Background = Brushes.Honeydew;
+        }
     }
+
+    private void OpenFolderBtn_Click(object sender, RoutedEventArgs e) => OutputFolder.Open(this, _outputPath);
 }

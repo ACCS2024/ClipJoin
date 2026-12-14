@@ -1,8 +1,5 @@
-﻿using System;
-using System.Diagnostics;
+using System.ComponentModel;
 using System.IO;
-using System.Linq;
-using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
@@ -10,660 +7,396 @@ using System.Windows.Media;
 using ClipJoin.Services;
 using Microsoft.Win32;
 
-namespace ClipJoin
+namespace ClipJoin;
+
+public partial class MainWindow : Window
 {
-    /// <summary>
-    /// Interaction logic for MainWindow.xaml
-    /// </summary>
-    public partial class MainWindow : Window
+    private readonly VideoMergeService _mergeService = new();
+    private readonly AiSortService _aiSortService = new();
+    private CancellationTokenSource? _operation;
+    private bool _closing;
+    private FolderAnalysis? _sortedAnalysis;
+    private string _lastSuggestion = "";
+    private string _lastOutputPath = "";
+
+    public MainWindow()
     {
-        private CancellationTokenSource? _cts;
-        private readonly VideoMergeService _mergeService = new();
-        private readonly AiSortService _aiSortService = new();
-        private string _lastOutputPath = "";
+        InitializeComponent();
+        VersionText.Text = $"ClipJoin v{typeof(MainWindow).Assembly.GetName().Version?.ToString(3)}";
+        RefreshStatus();
+    }
 
-        // Cached analysis for sort operations (set when user clicks Start or sort buttons)
-        private FolderAnalysis? _currentAnalysis;
-        private FolderAnalysisWrapper? _sortedAnalysis;
+    private void RefreshStatus()
+    {
+        var ready = FFmpegHelper.IsAvailable();
+        ToolsStatus.Visibility = ready ? Visibility.Visible : Visibility.Collapsed;
+        FFmpegWarningBorder.Visibility = ready ? Visibility.Collapsed : Visibility.Visible;
+        FFmpegStatusText.Text = "缺少 FFmpeg 或 FFprobe，安装后即可合并。";
+        StartBtn.IsEnabled = ready && _operation == null;
+        CoverStatus.Text = AppSettings.Load().CompressCovers ? "封面压缩已开启" : "封面按原图复制";
+    }
 
-        public MainWindow()
+    private void InputPathTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_operation != null) return;
+        ResetOrder();
+        ProgressSection.Visibility = OpenOutputBtn.Visibility = Visibility.Collapsed;
+        FooterText.Text = "就绪";
+        var input = InputPathTextBox.Text.Trim();
+        if (!string.IsNullOrWhiteSpace(OutputPathTextBox.Text) && OutputPathTextBox.Text != _lastSuggestion)
+            return; // Keep an explicitly chosen destination when the input changes.
+
+        try
         {
-            InitializeComponent();
-            CheckFFmpegStatus();
+            _lastSuggestion = Path.IsPathFullyQualified(input) ? FolderScanner.GetDefaultOutputPath(input) : "";
         }
-
-        /// <summary>
-        /// Checks FFmpeg availability and updates the UI status indicators.
-        /// </summary>
-        private void CheckFFmpegStatus()
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
-            if (FFmpegHelper.IsAvailable())
-            {
-                FFmpegOkBorder.Visibility = Visibility.Visible;
-                FFmpegWarningBorder.Visibility = Visibility.Collapsed;
-                StartBtn.IsEnabled = true;
-            }
+            _lastSuggestion = ""; // Let the user finish editing before validating the path.
+        }
+        OutputPathTextBox.Text = _lastSuggestion;
+    }
+
+    private void BrowseInput_Click(object sender, RoutedEventArgs e) =>
+        BrowseFolder(InputPathTextBox, "选择包含视频的文件夹");
+
+    private void BrowseOutput_Click(object sender, RoutedEventArgs e) =>
+        BrowseFolder(OutputPathTextBox, "选择输出文件夹");
+
+    private void BrowseFolder(TextBox target, string title)
+    {
+        if (_operation != null) return;
+        var dialog = new OpenFolderDialog { Title = title };
+        if (dialog.ShowDialog(this) == true) target.Text = dialog.FolderName;
+    }
+
+    private void Window_DragOver(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+        e.Effects = _operation == null ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    private void Window_Drop(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+        e.Handled = true;
+        if (_operation != null || e.Data.GetData(DataFormats.FileDrop) is not string[] { Length: > 0 } paths)
+            return;
+
+        var position = e.GetPosition(OutputPathTextBox);
+        var target = new Rect(OutputPathTextBox.RenderSize).Contains(position) ? OutputPathTextBox : InputPathTextBox;
+        var path = paths[0];
+        target.Text = File.Exists(path) ? Path.GetDirectoryName(path) ?? "" : path;
+        if (paths.Length > 1)
+            FooterText.Text = "已使用第一项所在的目录，请确认路径。";
+    }
+
+    private async Task RunAsync(string name, Func<CancellationToken, Task> work)
+    {
+        if (_operation != null) return;
+        using var operation = new CancellationTokenSource();
+        _operation = operation;
+        PathPanel.IsEnabled = SettingsBtn.IsEnabled = InstallFFmpegBtn.IsEnabled =
+            AiSortBtn.IsEnabled = ManualSortBtn.IsEnabled = StartBtn.IsEnabled = ExportBtn.IsEnabled = false;
+        CancelBtn.IsEnabled = true;
+        ProgressSection.Visibility = Visibility.Collapsed;
+        FooterText.Text = name + "…";
+        try
+        {
+            await work(operation.Token);
+        }
+        catch (OperationCanceledException) when (operation.IsCancellationRequested)
+        {
+            FooterText.Text = "已取消";
+            ProgressSection.Visibility = Visibility.Collapsed;
+            AppendLog($"已取消{name}，已输出的文件会保留。");
+        }
+        catch (Exception ex)
+        {
+            FooterText.Text = name + "失败";
+            ProgressSection.Visibility = Visibility.Collapsed;
+            AppendLog(ex.Message, error: true);
+            if (!_closing) MessageBox.Show(this, ex.Message, FooterText.Text, MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _operation = null;
+            CancelBtn.IsEnabled = false;
+            PathPanel.IsEnabled = SettingsBtn.IsEnabled = InstallFFmpegBtn.IsEnabled =
+                AiSortBtn.IsEnabled = ManualSortBtn.IsEnabled = ExportBtn.IsEnabled = true;
+            if (_closing) Close();
             else
             {
-                FFmpegOkBorder.Visibility = Visibility.Collapsed;
-                FFmpegWarningBorder.Visibility = Visibility.Visible;
-                StartBtn.IsEnabled = false;
+                RefreshStatus();
+                if (FooterText.Text.EndsWith('…')) FooterText.Text = "就绪";
             }
         }
+    }
 
-        /// <summary>
-        /// Auto-fills the output path based on the input path.
-        /// Called whenever the input path changes (typing, browse, or drag-drop).
-        /// </summary>
-        private void AutoFillOutputPath(string inputPath)
+    private void Cancel_Click(object sender, RoutedEventArgs e)
+    {
+        if (_operation == null) return;
+        CancelBtn.IsEnabled = false;
+        FooterText.Text = "正在取消…";
+        _operation.Cancel();
+    }
+
+    private void Window_Closing(object? sender, CancelEventArgs e)
+    {
+        if (_operation == null) return;
+        e.Cancel = true;
+        if (_closing) return;
+        if (!_operation.IsCancellationRequested &&
+            MessageBox.Show(this, "当前操作尚未完成。取消操作并退出？", "退出 ClipJoin",
+                MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
+        // The nested message loop can finish the work while the confirmation is open.
+        if (_operation == null)
         {
-            if (string.IsNullOrWhiteSpace(inputPath) || !Directory.Exists(inputPath))
-                return;
-            OutputPathTextBox.Text = VideoMergeService.GetDefaultOutputPath(inputPath);
+            e.Cancel = false;
+            return;
         }
+        _closing = true;
+        Cancel_Click(this, new RoutedEventArgs());
+    }
 
-        private void InputPathTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    private async void InstallFFmpeg_Click(object sender, RoutedEventArgs e) =>
+        await RunAsync("安装 FFmpeg", async token =>
         {
-            AutoFillOutputPath(InputPathTextBox.Text.Trim());
+            var progress = new Progress<(string message, double percent)>(p =>
+            {
+                if (_operation?.Token != token || token.IsCancellationRequested) return;
+                FFmpegStatusText.Text = p.message;
+                FooterText.Text = $"安装 FFmpeg  {p.percent:F0}%";
+            });
+            await FFmpegHelper.DownloadAndInstallAsync(progress, token);
+            AppendLog("FFmpeg 和 FFprobe 安装成功。");
+            FooterText.Text = "安装完成";
+        });
+
+    private async Task<FolderAnalysis> ScanAsync(CancellationToken token)
+    {
+        var input = InputPathTextBox.Text.Trim();
+        if (input.Length == 0) throw new InvalidOperationException("请先选择输入文件夹。");
+
+        FooterText.Text = "正在扫描输入文件夹…";
+        var analysis = await Task.Run(() => FolderScanner.Analyze(input, token), token);
+        token.ThrowIfCancellationRequested();
+        if (analysis.Groups.Count == 0)
+        {
+            ResetOrder();
+            throw new InvalidOperationException("输入目录及其一级子目录中没有找到视频文件。");
         }
+        foreach (var warning in analysis.ScanWarnings) AppendLog(warning, error: true);
+        if (_sortedAnalysis == null) return analysis;
+        if (analysis.ApplyOrder(_sortedAnalysis) is { } ordered) return ordered;
+        ResetOrder();
+        throw new InvalidOperationException("视频列表已变化，已清除过期顺序。请重新排序，或直接使用自然顺序合并。");
+    }
 
-        /// <summary>
-        /// Handles drag-over on the input TextBox to accept folders and files.
-        /// </summary>
-        private void InputPath_DragOver(object sender, DragEventArgs e)
+    private void ResetOrder()
+    {
+        _sortedAnalysis = null;
+        OrderLabel.Text = "自然排序";
+    }
+
+    private async void Start_Click(object sender, RoutedEventArgs e) =>
+        await RunAsync("合并", async token =>
         {
-            e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop)
-                ? DragDropEffects.Copy
-                : DragDropEffects.None;
-            e.Handled = true;
-        }
+            var analysis = await ScanAsync(token);
+            var output = OutputPathTextBox.Text.Trim();
+            if (output.Length == 0)
+                OutputPathTextBox.Text = output = FolderScanner.GetDefaultOutputPath(analysis.InputPath);
 
-        /// <summary>
-        /// Handles drop on the input TextBox. Accepts folders directly,
-        /// and for video files uses their parent directory.
-        /// </summary>
-        private void InputPath_Drop(object sender, DragEventArgs e)
-        {
-            if (!e.Data.GetDataPresent(DataFormats.FileDrop))
-                return;
-
-            var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-            if (paths == null || paths.Length == 0)
-                return;
-
-            var first = paths[0];
-            if (Directory.Exists(first))
+            var plan = await Task.Run(() => new MergePlan(analysis, output, token), token);
+            token.ThrowIfCancellationRequested();
+            if (analysis.Mode == FolderMode.SubDirectory)
             {
-                InputPathTextBox.Text = first;
-            }
-            else if (File.Exists(first))
-            {
-                var parentDir = Path.GetDirectoryName(first);
-                if (!string.IsNullOrEmpty(parentDir))
-                    InputPathTextBox.Text = parentDir;
-            }
-
-            e.Handled = true;
-        }
-
-        private void BrowseInput_Click(object sender, RoutedEventArgs e)
-        {
-            var dialog = new OpenFolderDialog
-            {
-                Title = "选择包含视频文件的文件夹"
-            };
-
-            if (dialog.ShowDialog() == true)
-            {
-                InputPathTextBox.Text = dialog.FolderName;
-            }
-        }
-
-        private void OutputPath_DragOver(object sender, DragEventArgs e)
-        {
-            e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop)
-                ? DragDropEffects.Copy
-                : DragDropEffects.None;
-            e.Handled = true;
-        }
-
-        private void OutputPath_Drop(object sender, DragEventArgs e)
-        {
-            if (!e.Data.GetDataPresent(DataFormats.FileDrop))
-                return;
-
-            var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-            if (paths == null || paths.Length == 0)
-                return;
-
-            var first = paths[0];
-            if (Directory.Exists(first))
-            {
-                OutputPathTextBox.Text = first;
-            }
-            else if (File.Exists(first))
-            {
-                var parentDir = Path.GetDirectoryName(first);
-                if (!string.IsNullOrEmpty(parentDir))
-                    OutputPathTextBox.Text = parentDir;
-            }
-
-            e.Handled = true;
-        }
-
-        private void BrowseOutput_Click(object sender, RoutedEventArgs e)
-        {
-            var dialog = new OpenFolderDialog
-            {
-                Title = "选择输出文件夹（留空则自动生成）"
-            };
-
-            if (dialog.ShowDialog() == true)
-            {
-                OutputPathTextBox.Text = dialog.FolderName;
-            }
-        }
-
-        private async void InstallFFmpeg_Click(object sender, RoutedEventArgs e)
-        {
-            InstallFFmpegBtn.IsEnabled = false;
-            FFmpegStatusText.Text = "正在下载安装 FFmpeg，请稍候...";
-            ProgressSection.Visibility = Visibility.Visible;
-
-            try
-            {
-                var progress = new Progress<(string message, double percent)>(p =>
+                var groups = analysis.Groups.Select(group =>
                 {
-                    FFmpegStatusText.Text = p.message;
-                    TotalProgressBar.Value = p.percent;
-                    StatusText.Text = p.message;
-                    TotalPercentText.Text = $"{p.percent:F0}%";
+                    var source = group.SourceDir == analysis.InputPath ? "当前目录" : Path.GetFileName(group.SourceDir);
+                    return ($"{source} → {group.Name}.mp4", group.VideoFiles.Count);
                 });
-
-                await FFmpegHelper.DownloadAndInstallAsync(progress);
-                CheckFFmpegStatus();
-                AppendLog("✅ FFmpeg 安装成功！");
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"FFmpeg 安装失败:\n{ex.Message}", "安装失败",
-                    MessageBoxButton.OK, MessageBoxImage.Error);
-                FFmpegStatusText.Text = "FFmpeg 安装失败，请重试";
-                InstallFFmpegBtn.IsEnabled = true;
-            }
-            finally
-            {
-                ProgressSection.Visibility = Visibility.Collapsed;
-                TotalProgressBar.Value = 0;
-                TotalPercentText.Text = "0%";
-            }
-        }
-
-        private async void Start_Click(object sender, RoutedEventArgs e)
-        {
-            var inputPath = InputPathTextBox.Text.Trim();
-
-            if (string.IsNullOrEmpty(inputPath))
-            {
-                MessageBox.Show("请选择输入文件夹", "提示",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-
-            if (!Directory.Exists(inputPath))
-            {
-                MessageBox.Show("输入文件夹不存在，请检查路径是否正确", "错误",
-                    MessageBoxButton.OK, MessageBoxImage.Error);
-                return;
-            }
-
-            // Analyze the folder structure
-            var analysis = _mergeService.AnalyzeFolder(inputPath);
-
-            // Use AI/manual sorted result if available, otherwise use natural sort
-            FolderAnalysis effectiveAnalysis;
-            if (_sortedAnalysis != null)
-            {
-                effectiveAnalysis = _sortedAnalysis.ToAnalysis();
-                AppendLog($"[{DateTime.Now:HH:mm:ss}] ℹ️ 使用自定义排序结果");
-            }
-            else
-            {
-                effectiveAnalysis = analysis;
-            }
-
-            if (effectiveAnalysis.Groups.Count == 0 ||
-                effectiveAnalysis.Groups.All(g => g.VideoFiles.Count == 0))
-            {
-                MessageBox.Show(
-                    "未在指定文件夹中找到视频文件\n\n" +
-                    "支持的格式: MP4, MKV, AVI, MOV, WMV, FLV, TS, M4V",
-                    "未找到视频",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
-
-            // Notify user about subdirectory mode
-            if (effectiveAnalysis.Mode == FolderMode.SubDirectory)
-            {
-                var dlg = new SubdirConfirmDialog(
-                    effectiveAnalysis.Groups.Count,
-                    effectiveAnalysis.Groups.Select(g => (g.Name, g.VideoFiles.Count)))
-                {
-                    Owner = this
-                };
-                dlg.ShowDialog();
-                if (!dlg.Confirmed)
+                if (new SubdirConfirmDialog(analysis.Groups.Count, groups) { Owner = this }.ShowDialog() != true)
                     return;
             }
 
-            // Determine output path
-            var outputPath = OutputPathTextBox.Text.Trim();
-            if (string.IsNullOrEmpty(outputPath))
-            {
-                outputPath = VideoMergeService.GetDefaultOutputPath(inputPath);
-            }
-
-            // Validate: input and output must not be the same directory
-            try
-            {
-                var normalizedInput = Path.GetFullPath(inputPath)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                var normalizedOutput = Path.GetFullPath(outputPath)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-
-                if (string.Equals(normalizedInput, normalizedOutput, StringComparison.OrdinalIgnoreCase))
-                {
-                    MessageBox.Show("输入文件夹和输出文件夹不能相同，否则可能覆盖源文件", "错误",
-                        MessageBoxButton.OK, MessageBoxImage.Error);
-                    return;
-                }
-
-                // Prevent output inside input (would cause recursive processing)
-                if (normalizedOutput.StartsWith(normalizedInput + Path.DirectorySeparatorChar,
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    MessageBox.Show("输出文件夹不能位于输入文件夹内部，否则可能导致递归处理", "错误",
-                        MessageBoxButton.OK, MessageBoxImage.Error);
-                    return;
-                }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"路径无效: {ex.Message}", "错误",
-                    MessageBoxButton.OK, MessageBoxImage.Error);
-                return;
-            }
-
-            _lastOutputPath = outputPath;
-
-            // ── Pre-flight: check for output file conflicts ─────────────────────────
-            var resolution = Services.ConflictResolution.Overwrite;
-            var conflicts = Services.VideoMergeService.ScanConflicts(effectiveAnalysis, outputPath);
-            if (conflicts.Count > 0)
-            {
-                var settings = AppSettings.Load();
-                if (settings.DefaultConflictResolution != Services.ConflictResolution.Ask)
-                {
-                    // Use remembered preference — no dialog needed
-                    resolution = settings.DefaultConflictResolution;
-                    var label = resolution switch
-                    {
-                        Services.ConflictResolution.Skip => "跳过",
-                        Services.ConflictResolution.Rename => "自动重命名",
-                        _ => "覆盖"
-                    };
-                    AppendLog($"[{DateTime.Now:HH:mm:ss}] ⚠ 发现 {conflicts.Count} 个已存在的输出文件，将按记住的设置执行：{label}");
-                }
-                else
-                {
-                    var dlg = new ConflictDialog(conflicts) { Owner = this };
-                    dlg.ShowDialog();
-                    if (!dlg.Confirmed)
-                        return;
-
-                    resolution = dlg.SelectedResolution;
-
-                    if (dlg.RememberChoice)
-                    {
-                        settings.DefaultConflictResolution = resolution;
-                        settings.Save();
-                    }
-                }
-            }
-            // ───────────────────────────────────────────────────────────────────────
-
-            // Prepare UI
-            _cts = new CancellationTokenSource();
-            SetUIBusy(true);
-            ProgressSection.Visibility = Visibility.Visible;
-            OpenOutputBtn.Visibility = Visibility.Collapsed;
-            LogTextBox.Document.Blocks.Clear();
-            LogPlaceholder.Visibility = Visibility.Collapsed;
-
-            AppendLog($"输入目录: {inputPath}");
-            AppendLog($"输出目录: {outputPath}");
-            AppendLog($"模式: {(effectiveAnalysis.Mode == FolderMode.SubDirectory ? "子目录模式" : "直接模式")}");
-            AppendLog($"共 {effectiveAnalysis.Groups.Count} 个合并任务，" +
-                      $"{effectiveAnalysis.Groups.Sum(g => g.VideoFiles.Count)} 个视频文件");
-            AppendLog(new string('─', 50));
-
-            try
-            {
-                var progress = new Progress<MergeProgress>(UpdateProgress);
-                var summary = await _mergeService.MergeAsync(effectiveAnalysis, outputPath, progress, resolution, _cts.Token);
-
-                // Clear sorted analysis after successful merge
-                _sortedAnalysis = null;
-
-                OpenOutputBtn.Visibility = Visibility.Visible;
-                var resultDlg = new MergeResultDialog(summary, outputPath) { Owner = this };
-                resultDlg.ShowDialog();
-            }
-            catch (OperationCanceledException)
-            {
-                AppendLog($"[{DateTime.Now:HH:mm:ss}] ⚠️ 用户取消了操作");
-                StatusText.Text = "已取消";
-                FooterText.Text = "已取消";
-            }
-            catch (Exception ex)
-            {
-                AppendLogError($"[{DateTime.Now:HH:mm:ss}] ❌ 错误: {ex.Message}");
-                MessageBox.Show($"合并过程中出现错误:\n{ex.Message}", "错误",
-                    MessageBoxButton.OK, MessageBoxImage.Error);
-            }
-            finally
-            {
-                SetUIBusy(false);
-                _cts?.Dispose();
-                _cts = null;
-            }
-        }
-
-        private void Cancel_Click(object sender, RoutedEventArgs e)
-        {
-            if (_cts != null)
-            {
-                _cts.Cancel();
-                CancelBtn.IsEnabled = false;
-                StatusText.Text = "正在取消...";
-            }
-        }
-
-        private void OpenOutput_Click(object sender, RoutedEventArgs e)
-        {
-            if (Directory.Exists(_lastOutputPath))
-            {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = _lastOutputPath,
-                    UseShellExecute = true
-                });
-            }
-        }
-
-        /// <summary>
-        /// Handles drag-over events to show drop feedback.
-        /// Accepts both folders and files (files will use their parent directory).
-        /// </summary>
-        private void Window_DragOver(object sender, DragEventArgs e)
-        {
-            e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop)
-                ? DragDropEffects.Copy
-                : DragDropEffects.None;
-            e.Handled = true;
-        }
-
-        /// <summary>
-        /// Handles drop onto the window. Accepts folders directly,
-        /// and for files uses their parent directory as the input path.
-        /// </summary>
-        private void Window_Drop(object sender, DragEventArgs e)
-        {
-            if (!e.Data.GetDataPresent(DataFormats.FileDrop))
-                return;
-
-            var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-            if (paths == null || paths.Length == 0)
-                return;
-
-            var first = paths[0];
-            if (Directory.Exists(first))
-            {
-                InputPathTextBox.Text = first;
-            }
-            else if (File.Exists(first))
-            {
-                var parentDir = Path.GetDirectoryName(first);
-                if (!string.IsNullOrEmpty(parentDir))
-                    InputPathTextBox.Text = parentDir;
-            }
-        }
-
-        /// <summary>
-        /// Updates all progress indicators from a MergeProgress object.
-        /// </summary>
-        private void UpdateProgress(MergeProgress p)
-        {
-            StatusText.Text = p.StatusMessage;
-            CurrentTaskText.Text = p.CurrentTask;
-            FolderProgressBar.Value = p.FolderPercent;
-            FolderPercentText.Text = $"{p.FolderPercent:F0}%";
-            TotalProgressBar.Value = p.TotalPercent;
-            TotalPercentText.Text = $"{p.TotalPercent:F0}%";
-            ElapsedTimeText.Text = $"已用时: {VideoMergeService.FormatTimeSpan(p.Elapsed)}";
-            RemainingTimeText.Text = p.EstimatedRemaining > TimeSpan.Zero
-                ? $"预计剩余: {VideoMergeService.FormatTimeSpan(p.EstimatedRemaining)}"
-                : "预计剩余: --";
-            FooterText.Text = $"进度: {p.CompletedFolders}/{p.TotalFolders} 个任务 | {p.TotalPercent:F1}%";
-
-            if (!string.IsNullOrEmpty(p.LogMessage))
-            {
-                if (p.IsGroupError)
-                    AppendLogError(p.LogMessage);
-                else
-                    AppendLog(p.LogMessage);
-            }
-        }
-
-        private void AppendLog(string message)
-        {
-            LogPlaceholder.Visibility = Visibility.Collapsed;
-            var para = new Paragraph(new Run(message))
-            {
-                Margin = new Thickness(0),
-                LineHeight = 1.4 * LogTextBox.FontSize
-            };
-            LogTextBox.Document.Blocks.Add(para);
-            LogTextBox.ScrollToEnd();
-        }
-
-        /// <summary>Appends a log line in red to highlight failures.</summary>
-        private void AppendLogError(string message)
-        {
-            LogPlaceholder.Visibility = Visibility.Collapsed;
-            var para = new Paragraph(new Run(message))
-            {
-                Margin      = new Thickness(0),
-                LineHeight  = 1.4 * LogTextBox.FontSize,
-                Foreground  = Brushes.Crimson
-            };
-            LogTextBox.Document.Blocks.Add(para);
-            LogTextBox.ScrollToEnd();
-        }
-
-        /// <summary>
-        /// Toggles UI elements between busy and idle states.
-        /// </summary>
-        private void SetUIBusy(bool busy)
-        {
-            StartBtn.IsEnabled = !busy && FFmpegHelper.IsAvailable();
-            CancelBtn.IsEnabled = busy;
-            InputPathTextBox.IsEnabled = !busy;
-            OutputPathTextBox.IsEnabled = !busy;
-            AiSortBtn.IsEnabled = !busy;
-            ManualSortBtn.IsEnabled = !busy;
-        }
-
-        // ────── AI Sort ──────
-
-        private FolderAnalysis? TryGetAnalysis()
-        {
-            var inputPath = InputPathTextBox.Text.Trim();
-            if (string.IsNullOrEmpty(inputPath) || !Directory.Exists(inputPath))
-            {
-                MessageBox.Show("请先选择有效的输入文件夹", "提示",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-                return null;
-            }
-
-            _currentAnalysis = _mergeService.AnalyzeFolder(inputPath);
-            if (_currentAnalysis.Groups.Count == 0 ||
-                _currentAnalysis.Groups.All(g => g.VideoFiles.Count == 0))
-            {
-                MessageBox.Show("未找到视频文件", "提示",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-                return null;
-            }
-
-            return _currentAnalysis;
-        }
-
-        private async void AiSort_Click(object sender, RoutedEventArgs e)
-        {
             var settings = AppSettings.Load();
-            if (!settings.IsConfigured)
+            var resolution = ChooseResolution(plan, settings);
+            if (resolution == null) return;
+            token.ThrowIfCancellationRequested();
+            LogTextBox.Document.Blocks.Clear();
+            AppendLog($"输入目录　{analysis.InputPath}\n输出目录　{plan.OutputPath}");
+            AppendLog($"共 {analysis.Groups.Count} 组，{analysis.Groups.Sum(g => g.VideoFiles.Count)} 个视频，{OrderLabel.Text}。" +
+                (settings.CompressCovers ? "自动压缩封面。" : "复制原图。"));
+            foreach (var warning in analysis.ScanWarnings) AppendLog(warning, error: true);
+            if (plan.Conflicts.Count > 0)
             {
-                var result = MessageBox.Show(
-                    "尚未配置 AI 接口，是否现在配置？", "AI 未配置",
-                    MessageBoxButton.YesNo, MessageBoxImage.Question);
-                if (result == MessageBoxResult.Yes)
-                    Settings_Click(sender, e);
-                return;
+                var action = resolution switch
+                {
+                    ConflictResolution.Rename => "自动重命名",
+                    ConflictResolution.Overwrite => "覆盖",
+                    _ => "跳过"
+                };
+                AppendLog($"发现 {plan.Conflicts.Count} 个同名文件，处理方式为{action}。");
             }
 
-            var analysis = TryGetAnalysis();
-            if (analysis == null) return;
-
-            AiSortBtn.IsEnabled = false;
-            AiSortBtn.Content = "🤖 排序中...";
-            LogPlaceholder.Visibility = Visibility.Collapsed;
-            AppendLog($"[{DateTime.Now:HH:mm:ss}] 🤖 开始 AI 智能排序...");
-
-            var wrapper = FolderAnalysisWrapper.FromAnalysis(analysis);
-            var success = true;
-
+            _lastOutputPath = plan.OutputPath;
+            OpenOutputBtn.Visibility = Visibility.Collapsed;
+            ProgressSection.Visibility = Visibility.Visible;
+            UpdateProgress(new MergeProgress { StatusMessage = "准备合并", TotalFolders = analysis.Groups.Count });
+            var progress = new Progress<MergeProgress>(p =>
+            {
+                if (_operation?.Token == token && !token.IsCancellationRequested) UpdateProgress(p);
+            });
+            MergeSummary summary;
             try
             {
-                foreach (var group in wrapper.Groups)
-                {
-                    if (group.VideoFiles.Count <= 1) continue;
-
-                    AppendLog($"[{DateTime.Now:HH:mm:ss}]   排序: {group.Name} ({group.VideoFiles.Count} 个文件)");
-
-                    try
-                    {
-                        group.VideoFiles = await _aiSortService.SortFilesAsync(
-                            group.VideoFiles, settings);
-
-                        AppendLog($"[{DateTime.Now:HH:mm:ss}]   ✅ {group.Name} 排序完成");
-                        for (int i = 0; i < group.VideoFiles.Count; i++)
-                            AppendLog($"[{DateTime.Now:HH:mm:ss}]     {i + 1,3}. {Path.GetFileName(group.VideoFiles[i])}");
-                    }
-                    catch (Exception ex)
-                    {
-                        success = false;
-                        AppendLog($"[{DateTime.Now:HH:mm:ss}]   ❌ {group.Name} 排序失败: {ex.Message}");
-                    }
-                }
-
-                _sortedAnalysis = wrapper;
-
-                if (success)
-                {
-                    AppendLog($"[{DateTime.Now:HH:mm:ss}] 🎉 AI 排序全部完成！下次合并将使用 AI 排序结果");
-                    MessageBox.Show(
-                        "AI 排序完成！文件已按智能顺序排列。\n点击「开始合并」将使用新的排序。",
-                        "排序完成", MessageBoxButton.OK, MessageBoxImage.Information);
-                }
-                else
-                {
-                    AppendLog($"[{DateTime.Now:HH:mm:ss}] ⚠️ 部分任务排序失败，可查看日志或导出错误日志");
-                    MessageBox.Show(
-                        "部分文件夹排序失败，失败的将保持原始顺序。\n详情请查看日志或导出错误日志。",
-                        "排序部分完成", MessageBoxButton.OK, MessageBoxImage.Warning);
-                }
-            }
-            catch (Exception ex)
-            {
-                AppendLog($"[{DateTime.Now:HH:mm:ss}] ❌ AI 排序异常: {ex.Message}");
-                MessageBox.Show($"AI 排序失败:\n{ex.Message}", "错误",
-                    MessageBoxButton.OK, MessageBoxImage.Error);
+                summary = await Task.Run(() => _mergeService.MergeAsync(plan, progress, resolution.Value, token,
+                    settings.CompressCovers), token);
             }
             finally
             {
-                AiSortBtn.IsEnabled = true;
-                AiSortBtn.Content = "🤖 AI 排序";
+                // A cancelled batch can still have completed videos and a partial log.
+                if (!_closing && Directory.Exists(plan.OutputPath)) OpenOutputBtn.Visibility = Visibility.Visible;
+            }
+            if (_closing) return;
+            FooterText.Text = $"成功 {summary.SucceededCount}，跳过 {summary.SkippedCount}，失败 {summary.Failed.Count}";
+            new MergeResultDialog(summary, plan.OutputPath) { Owner = this }.ShowDialog();
+        });
+
+    private ConflictResolution? ChooseResolution(MergePlan plan, AppSettings settings)
+    {
+        if (plan.Conflicts.Count == 0) return ConflictResolution.Ask;
+        if (settings.DefaultConflictResolution != ConflictResolution.Ask) return settings.DefaultConflictResolution;
+
+        var dialog = new ConflictDialog(plan.Conflicts) { Owner = this };
+        if (dialog.ShowDialog() != true) return null;
+        if (dialog.RememberChoice)
+        {
+            settings.DefaultConflictResolution = dialog.SelectedResolution;
+            try { settings.Save(); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"无法保存偏好，本次选择仍然有效。\n{ex.Message}", "设置未保存",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
+        return dialog.SelectedResolution;
+    }
 
-        // ────── Manual Sort ──────
+    private void UpdateProgress(MergeProgress p)
+    {
+        StatusText.Text = p.StatusMessage;
+        CurrentTaskText.Text = p.CurrentTask;
+        FolderProgressBar.Value = p.FolderPercent;
+        FolderPercentText.Text = $"{p.FolderPercent:F0}%";
+        TotalProgressBar.Value = p.TotalPercent;
+        TotalPercentText.Text = $"{p.TotalPercent:F0}%";
+        var remaining = p.EstimatedRemaining > TimeSpan.Zero ? VideoMergeService.FormatTimeSpan(p.EstimatedRemaining) : "--";
+        TimeText.Text = $"已用 {VideoMergeService.FormatTimeSpan(p.Elapsed)}　预计剩余 {remaining}";
+        FooterText.Text = $"已处理 {p.CompletedFolders}/{p.TotalFolders} 个任务";
+        if (!string.IsNullOrEmpty(p.LogMessage)) AppendLog(p.LogMessage, p.IsGroupError);
+    }
 
-        private void ManualSort_Click(object sender, RoutedEventArgs e)
+    private void AppendLog(string message, bool error = false)
+    {
+        LogPlaceholder.Visibility = Visibility.Collapsed;
+        var blocks = LogTextBox.Document.Blocks;
+        while (blocks.Count >= 400) blocks.Remove(blocks.FirstBlock);
+        var paragraph = new Paragraph(new Run(message)) { Margin = new Thickness(0, 2, 0, 2) };
+        if (error) paragraph.Foreground = Brushes.Firebrick;
+        blocks.Add(paragraph);
+        LogTextBox.ScrollToEnd();
+    }
+
+    private async void AiSort_Click(object sender, RoutedEventArgs e)
+    {
+        var settings = AppSettings.Load();
+        if (!settings.IsConfigured)
         {
-            var analysis = TryGetAnalysis();
-            if (analysis == null) return;
-
-            var wrapper = _sortedAnalysis ?? FolderAnalysisWrapper.FromAnalysis(analysis);
-            var sortWindow = new ManualSortWindow(wrapper) { Owner = this };
-
-            if (sortWindow.ShowDialog() == true && sortWindow.Result != null)
-            {
-                _sortedAnalysis = sortWindow.Result;
-                LogPlaceholder.Visibility = Visibility.Collapsed;
-                AppendLog($"[{DateTime.Now:HH:mm:ss}] ✋ 手动排序已确认，下次合并将使用自定义顺序");
-                foreach (var g in _sortedAnalysis.Groups)
-                {
-                    AppendLog($"[{DateTime.Now:HH:mm:ss}]   {g.Name}:");
-                    for (int i = 0; i < g.VideoFiles.Count; i++)
-                        AppendLog($"[{DateTime.Now:HH:mm:ss}]     {i + 1,3}. {Path.GetFileName(g.VideoFiles[i])}");
-                }
-            }
+            if (MessageBox.Show(this, "尚未配置 AI 接口。现在打开设置？", "AI 排序",
+                MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+                OpenSettings(ai: true);
+            return;
         }
 
-        // ────── Settings ──────
-
-        private void Settings_Click(object sender, RoutedEventArgs e)
+        await RunAsync("AI 排序", async token =>
         {
-            var win = new SettingsWindow { Owner = this };
-            win.ShowDialog();
-        }
-
-        // ────── Export Log ──────
-
-        private void ExportLog_Click(object sender, RoutedEventArgs e)
-        {
-            var sfd = new SaveFileDialog
+            var analysis = await ScanAsync(token);
+            var groups = analysis.Groups.ToList();
+            int succeeded = 0, failed = 0;
+            for (int i = 0; i < groups.Count; i++)
             {
-                Title = "导出 AI 错误日志",
-                Filter = "Text files (*.txt)|*.txt|All files (*.*)|*.*",
-                FileName = $"ClipJoin_AI_Errors_{DateTime.Now:yyyyMMdd_HHmmss}.txt"
-            };
-
-            if (sfd.ShowDialog() == true)
-            {
+                token.ThrowIfCancellationRequested();
+                var group = groups[i];
+                if (group.VideoFiles.Count < 2) continue;
+                FooterText.Text = $"AI 排序 {i + 1}/{groups.Count}　{group.Name}";
                 try
                 {
-                    AiSortService.ExportLogs(sfd.FileName);
-                    MessageBox.Show($"日志已导出到:\n{sfd.FileName}", "导出成功",
-                        MessageBoxButton.OK, MessageBoxImage.Information);
+                    var files = await _aiSortService.SortFilesAsync(group.VideoFiles, settings, token);
+                    groups[i] = group with { VideoFiles = files };
+                    AppendLog($"{group.Name} 排序完成　" + string.Join(" → ", files.Take(10).Select(Path.GetFileName)) +
+                        (files.Count > 10 ? " …" : ""));
+                    succeeded++;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    MessageBox.Show($"导出失败: {ex.Message}", "错误",
-                        MessageBoxButton.OK, MessageBoxImage.Error);
+                    failed++;
+                    AppendLog($"{group.Name} 排序失败，保留原顺序。{ex.Message}", error: true);
                 }
             }
-        }
+            token.ThrowIfCancellationRequested();
+            if (succeeded > 0)
+            {
+                _sortedAnalysis = analysis with { Groups = groups };
+                OrderLabel.Text = failed == 0 ? "AI 排序" : "部分使用 AI 排序";
+            }
+            FooterText.Text = failed + succeeded == 0 ? "各组只有一个视频，无需排序" : $"排序成功 {succeeded} 组，失败 {failed} 组";
+            if (failed > 0)
+                MessageBox.Show(this, $"{FooterText.Text}。失败的组保留原顺序，请通过手动排序检查。", "AI 排序",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+        });
+    }
+
+    private async void ManualSort_Click(object sender, RoutedEventArgs e) =>
+        await RunAsync("手动排序", async token =>
+        {
+            var analysis = await ScanAsync(token);
+            var window = new ManualSortWindow(analysis) { Owner = this };
+            if (window.ShowDialog() != true || window.Result == null) return;
+            _sortedAnalysis = window.Result;
+            OrderLabel.Text = "手动排序";
+            FooterText.Text = "已确认播放顺序";
+            AppendLog("已保存本次手动排序，合并将使用确认后的顺序。");
+        });
+
+    private void OpenOutput_Click(object sender, RoutedEventArgs e) => OutputFolder.Open(this, _lastOutputPath);
+
+    private void Settings_Click(object sender, RoutedEventArgs e) => OpenSettings(ai: false);
+
+    private void OpenSettings(bool ai)
+    {
+        var window = new SettingsWindow { Owner = this };
+        if (ai) window.ShowAiSettings();
+        window.ShowDialog();
+        RefreshStatus();
+    }
+
+    private async void ExportLog_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "导出 AI 错误日志", Filter = "文本文件 (*.txt)|*.txt",
+            FileName = $"ClipJoin_AI_Errors_{DateTime.Now:yyyyMMdd_HHmmss}.txt"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        await RunAsync("导出 AI 错误日志", async token =>
+        {
+            var file = dialog.FileName;
+            await Task.Run(() => AiSortService.ExportLogs(file, token), token);
+            FooterText.Text = $"日志已导出到 {file}";
+        });
     }
 }

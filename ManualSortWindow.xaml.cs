@@ -1,328 +1,247 @@
-using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.IO;
-using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using ClipJoin.Services;
 
-namespace ClipJoin
+namespace ClipJoin;
+
+public partial class ManualSortWindow : Window
 {
-    public class FileItem
+    private sealed class FileItem(string path) : INotifyPropertyChanged
     {
-        public string Index { get; set; } = "";
-        public string FileName { get; set; } = "";
-        public string FullPath { get; set; } = "";
+        public string FullPath { get; } = path;
+        public string FileName { get; } = Path.GetFileName(path);
+        public int Index { get; private set; }
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public void SetIndex(int index)
+        {
+            if (Index == index) return;
+            Index = index;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Index)));
+        }
     }
 
-    public partial class ManualSortWindow : Window
+    private readonly FolderAnalysis _analysis;
+    private readonly ObservableCollection<FileItem>[] _orders;
+    private const string DragFormat = "ClipJoin.ManualSort";
+    private bool _dragging;
+    private Point _dragStartPoint;
+    private FileItem? _dragItem;
+    private bool _pendingSingleClick;
+    private ListBoxItem? _dropTarget;
+
+    public FolderAnalysis? Result { get; private set; }
+
+    public ManualSortWindow(FolderAnalysis analysis)
     {
-        private readonly FolderAnalysisWrapper _analysis;
-        private readonly Dictionary<string, List<string>> _originalOrders = new();
-        private readonly Dictionary<string, ObservableCollection<FileItem>> _groupItems = new();
+        _analysis = analysis;
+        // Group names need not be unique (e.g. a folder and its same-named child).
+        _orders = analysis.Groups.Select(g => BuildFileItems(g.VideoFiles)).ToArray();
+        InitializeComponent();
 
-        private Point _dragStartPoint;
+        GroupSelectorPanel.Visibility = _orders.Length > 1 ? Visibility.Visible : Visibility.Collapsed;
+        GroupComboBox.ItemsSource = analysis.Groups
+            .Select((g, i) => $"{i + 1}. {g.Name}（{g.VideoFiles.Count} 个文件）")
+            .ToList();
+        GroupComboBox.SelectedIndex = _orders.Length > 0 ? 0 : -1;
+        ConfirmBtn.IsEnabled = _orders.Any(files => files.Count > 0);
+        UpdateButtons();
+    }
 
-        /// <summary>
-        /// After confirmation, contains the updated analysis with reordered files.
-        /// </summary>
-        public FolderAnalysisWrapper? Result { get; private set; }
+    private static ObservableCollection<FileItem> BuildFileItems(IEnumerable<string> paths)
+    {
+        var items = new ObservableCollection<FileItem>(paths.Select(path => new FileItem(path)));
+        RefreshIndices(items);
+        return items;
+    }
 
-        public ManualSortWindow(FolderAnalysisWrapper analysis)
+    private static void RefreshIndices(ObservableCollection<FileItem> items)
+    {
+        for (int i = 0; i < items.Count; i++)
+            items[i].SetIndex(i + 1);
+    }
+
+    private ObservableCollection<FileItem>? CurrentItems => FileListBox.ItemsSource as ObservableCollection<FileItem>;
+
+    private void GroupComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        int index = GroupComboBox.SelectedIndex;
+        if (index < 0) return;
+
+        GroupComboBox.ToolTip = _analysis.Groups[index].SourceDir;
+        FileListBox.ItemsSource = _orders[index];
+        if (_orders[index].Count > 0)
+            FileListBox.ScrollIntoView(_orders[index][0]);
+
+        UpdateButtons();
+    }
+
+    private void UpdateButtons()
+    {
+        int count = FileListBox.Items.Count;
+        var selected = FileListBox.SelectedItems;
+        int first = count, last = 0;
+        foreach (FileItem item in selected)
         {
-            _analysis = analysis;
-            InitializeComponent();
-            InitializeGroups();
-
-            KeyDown += ManualSortWindow_KeyDown;
+            first = Math.Min(first, item.Index);
+            last = Math.Max(last, item.Index);
         }
 
-        private void InitializeGroups()
+        MoveUpBtn.IsEnabled = MoveToTopBtn.IsEnabled = last > selected.Count;
+        MoveDownBtn.IsEnabled = MoveToBottomBtn.IsEnabled = first <= count - selected.Count && selected.Count > 0;
+        ResetBtn.IsEnabled = count > 1;
+    }
+
+    private void FileListBox_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateButtons();
+
+    private void MoveSelected(bool down, int? insertionIndex = null)
+    {
+        if (CurrentItems is not { } items) return;
+        var selected = FileListBox.SelectedItems.Cast<FileItem>().ToHashSet();
+        if (selected.Count == 0) return;
+
+        if (insertionIndex is int index)
+            ManualOrder.MoveTo(items, selected, index);
+        else
+            ManualOrder.MoveOne(items, selected, down);
+
+        RefreshIndices(items);
+        UpdateButtons();
+        FileListBox.ScrollIntoView(down ? items.Last(selected.Contains) : items.First(selected.Contains));
+    }
+
+    private void MoveUp_Click(object sender, RoutedEventArgs e) => MoveSelected(false);
+    private void MoveDown_Click(object sender, RoutedEventArgs e) => MoveSelected(true);
+    private void MoveToTop_Click(object sender, RoutedEventArgs e) => MoveSelected(false, 0);
+    private void MoveToBottom_Click(object sender, RoutedEventArgs e) => MoveSelected(true, FileListBox.Items.Count);
+
+    private void Reset_Click(object sender, RoutedEventArgs e)
+    {
+        int index = GroupComboBox.SelectedIndex;
+        if (index < 0) return;
+
+        var paths = _analysis.Groups[index].VideoFiles.OrderBy(path => path, NaturalStringComparer.Instance);
+        FileListBox.ItemsSource = _orders[index] = BuildFileItems(paths);
+        if (_orders[index].Count > 0)
+            FileListBox.ScrollIntoView(_orders[index][0]);
+        UpdateButtons();
+    }
+
+    private void FileListBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key is Key.Up or Key.Down)
         {
-            if (_analysis.Groups.Count > 1)
-            {
-                GroupSelectorPanel.Visibility = Visibility.Visible;
-                foreach (var g in _analysis.Groups)
-                {
-                    GroupComboBox.Items.Add($"{g.Name} ({g.VideoFiles.Count} 个文件)");
-                }
-            }
-
-            foreach (var g in _analysis.Groups)
-            {
-                _originalOrders[g.Name] = [.. g.VideoFiles];
-                _groupItems[g.Name] = BuildFileItems(g.VideoFiles);
-            }
-
-            if (_analysis.Groups.Count > 0)
-            {
-                if (GroupComboBox.Items.Count > 0)
-                    GroupComboBox.SelectedIndex = 0;
-                else
-                    FileListBox.ItemsSource = _groupItems[_analysis.Groups[0].Name];
-            }
-        }
-
-        private static ObservableCollection<FileItem> BuildFileItems(List<string> paths)
-        {
-            var items = new ObservableCollection<FileItem>();
-            for (int i = 0; i < paths.Count; i++)
-            {
-                items.Add(new FileItem
-                {
-                    Index = $"{i + 1}.",
-                    FileName = Path.GetFileName(paths[i]),
-                    FullPath = paths[i]
-                });
-            }
-            return items;
-        }
-
-        private ObservableCollection<FileItem>? CurrentItems
-        {
-            get
-            {
-                if (_analysis.Groups.Count == 1)
-                    return _groupItems[_analysis.Groups[0].Name];
-
-                if (GroupComboBox.SelectedIndex >= 0 && GroupComboBox.SelectedIndex < _analysis.Groups.Count)
-                    return _groupItems[_analysis.Groups[GroupComboBox.SelectedIndex].Name];
-
-                return null;
-            }
-        }
-
-        private void GroupComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            if (CurrentItems != null)
-                FileListBox.ItemsSource = CurrentItems;
-        }
-
-        private void RefreshIndices(ObservableCollection<FileItem> items)
-        {
-            for (int i = 0; i < items.Count; i++)
-                items[i].Index = $"{i + 1}.";
-
-            // Force refresh
-            FileListBox.ItemsSource = null;
-            FileListBox.ItemsSource = items;
-        }
-
-        private void MoveUp_Click(object sender, RoutedEventArgs e)
-        {
-            MoveSelected(-1);
-        }
-
-        private void MoveDown_Click(object sender, RoutedEventArgs e)
-        {
-            MoveSelected(1);
-        }
-
-        private void MoveSelected(int direction)
-        {
-            var items = CurrentItems;
-            if (items == null) return;
-
-            var selectedIndex = FileListBox.SelectedIndex;
-            if (selectedIndex < 0) return;
-
-            var newIndex = selectedIndex + direction;
-            if (newIndex < 0 || newIndex >= items.Count) return;
-
-            var item = items[selectedIndex];
-            items.RemoveAt(selectedIndex);
-            items.Insert(newIndex, item);
-            RefreshIndices(items);
-            FileListBox.SelectedIndex = newIndex;
-            FileListBox.ScrollIntoView(items[newIndex]);
-        }
-
-        private void MoveToTop_Click(object sender, RoutedEventArgs e)
-        {
-            var items = CurrentItems;
-            if (items == null) return;
-
-            var selectedIndex = FileListBox.SelectedIndex;
-            if (selectedIndex <= 0) return;
-
-            var item = items[selectedIndex];
-            items.RemoveAt(selectedIndex);
-            items.Insert(0, item);
-            RefreshIndices(items);
-            FileListBox.SelectedIndex = 0;
-            FileListBox.ScrollIntoView(items[0]);
-        }
-
-        private void MoveToBottom_Click(object sender, RoutedEventArgs e)
-        {
-            var items = CurrentItems;
-            if (items == null) return;
-
-            var selectedIndex = FileListBox.SelectedIndex;
-            if (selectedIndex < 0 || selectedIndex >= items.Count - 1) return;
-
-            var item = items[selectedIndex];
-            items.RemoveAt(selectedIndex);
-            items.Add(item);
-            RefreshIndices(items);
-            FileListBox.SelectedIndex = items.Count - 1;
-            FileListBox.ScrollIntoView(items[^1]);
-        }
-
-        private void Reset_Click(object sender, RoutedEventArgs e)
-        {
-            foreach (var g in _analysis.Groups)
-            {
-                if (_originalOrders.TryGetValue(g.Name, out var original))
-                {
-                    _groupItems[g.Name] = BuildFileItems(original);
-                }
-            }
-
-            if (CurrentItems != null)
-                FileListBox.ItemsSource = CurrentItems;
-        }
-
-        private void ManualSortWindow_KeyDown(object sender, KeyEventArgs e)
-        {
-            if (Keyboard.Modifiers == ModifierKeys.Control)
-            {
-                if (e.Key == Key.Up) { MoveSelected(-1); e.Handled = true; }
-                else if (e.Key == Key.Down) { MoveSelected(1); e.Handled = true; }
-            }
-        }
-
-        // --- Drag-and-drop reordering ---
-
-        private void FileListBox_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
-        {
-            _dragStartPoint = e.GetPosition(null);
-        }
-
-        private void FileListBox_PreviewMouseMove(object sender, MouseEventArgs e)
-        {
-            if (e.LeftButton != MouseButtonState.Pressed) return;
-
-            var diff = _dragStartPoint - e.GetPosition(null);
-            if (Math.Abs(diff.X) < SystemParameters.MinimumHorizontalDragDistance &&
-                Math.Abs(diff.Y) < SystemParameters.MinimumVerticalDragDistance)
-                return;
-
-            if (FileListBox.SelectedItem is FileItem item)
-            {
-                DragDrop.DoDragDrop(FileListBox, item, DragDropEffects.Move);
-            }
-        }
-
-        private void FileListBox_DragOver(object sender, DragEventArgs e)
-        {
-            e.Effects = e.Data.GetDataPresent(typeof(FileItem))
-                ? DragDropEffects.Move
-                : DragDropEffects.None;
+            bool down = e.Key == Key.Down;
+            if (down ? MoveDownBtn.IsEnabled : MoveUpBtn.IsEnabled)
+                MoveSelected(down);
             e.Handled = true;
         }
+    }
 
-        private void FileListBox_Drop(object sender, DragEventArgs e)
+    private ListBoxItem? ContainerFor(object source) => source is DependencyObject element
+        ? ItemsControl.ContainerFromElement(FileListBox, element) as ListBoxItem
+        : null;
+
+    private void FileListBox_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        _dragItem = ContainerFor(e.OriginalSource)?.DataContext as FileItem;
+        _dragStartPoint = e.GetPosition(FileListBox);
+        // Wait for mouse-up before collapsing an existing multi-selection to one row.
+        _pendingSingleClick = _dragItem != null && Keyboard.Modifiers == ModifierKeys.None &&
+            FileListBox.SelectedItems.Count > 1 && FileListBox.SelectedItems.Contains(_dragItem);
+        if (_pendingSingleClick)
         {
-            if (!e.Data.GetDataPresent(typeof(FileItem))) return;
-            var items = CurrentItems;
-            if (items == null) return;
-
-            var droppedItem = (FileItem)e.Data.GetData(typeof(FileItem))!;
-
-            // Find drop target
-            var targetElement = e.OriginalSource as FrameworkElement;
-            FileItem? targetItem = null;
-            while (targetElement != null)
-            {
-                if (targetElement.DataContext is FileItem fi && fi != droppedItem)
-                {
-                    targetItem = fi;
-                    break;
-                }
-                targetElement = targetElement.Parent as FrameworkElement;
-            }
-
-            if (targetItem == null) return;
-
-            var oldIndex = items.IndexOf(droppedItem);
-            var newIndex = items.IndexOf(targetItem);
-            if (oldIndex < 0 || newIndex < 0 || oldIndex == newIndex) return;
-
-            items.RemoveAt(oldIndex);
-            items.Insert(newIndex, droppedItem);
-            RefreshIndices(items);
-            FileListBox.SelectedIndex = newIndex;
-        }
-
-        private void Confirm_Click(object sender, RoutedEventArgs e)
-        {
-            // Apply sorted orders back to analysis
-            Result = _analysis;
-            foreach (var g in Result.Groups)
-            {
-                if (_groupItems.TryGetValue(g.Name, out var items))
-                {
-                    g.VideoFiles = items.Select(fi => fi.FullPath).ToList();
-                }
-            }
-
-            DialogResult = true;
-            Close();
-        }
-
-        private void CancelBtn_Click(object sender, RoutedEventArgs e)
-        {
-            DialogResult = false;
-            Close();
+            FileListBox.CaptureMouse();
+            e.Handled = true;
         }
     }
 
-    /// <summary>
-    /// Mutable wrapper for FolderAnalysis to allow reordering video files.
-    /// </summary>
-    public class FolderAnalysisWrapper
+    private void FileListBox_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        public Services.FolderMode Mode { get; set; }
-        public List<MergeGroupWrapper> Groups { get; set; } = [];
-
-        public static FolderAnalysisWrapper FromAnalysis(Services.FolderAnalysis analysis)
+        if (_pendingSingleClick && _dragItem != null)
         {
-            return new FolderAnalysisWrapper
-            {
-                Mode = analysis.Mode,
-                Groups = analysis.Groups.Select(g => new MergeGroupWrapper
-                {
-                    Name = g.Name,
-                    SourceDir = g.SourceDir,
-                    VideoFiles = [.. g.VideoFiles],
-                    ImageFiles = [.. g.ImageFiles]
-                }).ToList()
-            };
+            FileListBox.ReleaseMouseCapture();
+            FileListBox.UnselectAll();
+            FileListBox.SelectedItem = _dragItem;
+            e.Handled = true;
         }
+        _dragItem = null;
+        _pendingSingleClick = false;
+    }
 
-        public Services.FolderAnalysis ToAnalysis()
+    private void FileListBox_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (e.LeftButton != MouseButtonState.Pressed || _dragItem == null ||
+            !FileListBox.SelectedItems.Contains(_dragItem)) return;
+
+        var diff = _dragStartPoint - e.GetPosition(FileListBox);
+        if (Math.Abs(diff.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(diff.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+
+        _pendingSingleClick = false;
+        _dragItem = null;
+        FileListBox.ReleaseMouseCapture();
+        _dragging = true;
+        try
         {
-            return new Services.FolderAnalysis
-            {
-                Mode = Mode,
-                Groups = Groups.Select(g => new Services.MergeGroup
-                {
-                    Name = g.Name,
-                    SourceDir = g.SourceDir,
-                    VideoFiles = [.. g.VideoFiles],
-                    ImageFiles = [.. g.ImageFiles]
-                }).ToList()
-            };
+            // Only the active window can reorder its selection. Never transfer the file objects.
+            using var marker = new MemoryStream([1]);
+            DragDrop.DoDragDrop(FileListBox, new DataObject(DragFormat, marker), DragDropEffects.Move);
+        }
+        finally
+        {
+            _dragging = false;
+            ClearDropTarget();
         }
     }
 
-    public class MergeGroupWrapper
+    private void ClearDropTarget()
     {
-        public string Name { get; set; } = "";
-        public string SourceDir { get; set; } = "";
-        public List<string> VideoFiles { get; set; } = [];
-        public List<string> ImageFiles { get; set; } = [];
+        _dropTarget?.ClearValue(TagProperty);
+        _dropTarget = null;
+    }
+
+    private void FileListBox_DragLeave(object sender, DragEventArgs e) => ClearDropTarget();
+
+    private void FileListBox_DragOver(object sender, DragEventArgs e)
+    {
+        ClearDropTarget();
+        e.Effects = DragDropEffects.None;
+        e.Handled = true;
+        if (!_dragging || !e.Data.GetDataPresent(DragFormat, false) || ContainerFor(e.OriginalSource) is not { } row) return;
+
+        _dropTarget = row;
+        row.Tag = e.GetPosition(row).Y < row.ActualHeight / 2 ? "Before" : "After";
+        e.Effects = DragDropEffects.Move;
+    }
+
+    private void FileListBox_Drop(object sender, DragEventArgs e)
+    {
+        ClearDropTarget();
+        e.Handled = true;
+        e.Effects = DragDropEffects.None;
+        if (!_dragging || !e.Data.GetDataPresent(DragFormat, false) || ContainerFor(e.OriginalSource) is not { } row) return;
+
+        int index = FileListBox.ItemContainerGenerator.IndexFromContainer(row);
+        if (index < 0) return;
+        bool after = e.GetPosition(row).Y >= row.ActualHeight / 2;
+        MoveSelected(after, after ? index + 1 : index);
+        e.Effects = DragDropEffects.Move;
+    }
+
+    private void Confirm_Click(object sender, RoutedEventArgs e)
+    {
+        Result = _analysis with
+        {
+            Groups = _analysis.Groups.Select((group, index) => group with
+            {
+                VideoFiles = _orders[index].Select(item => item.FullPath).ToList()
+            }).ToList()
+        };
+        DialogResult = true;
     }
 }

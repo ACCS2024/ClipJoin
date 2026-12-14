@@ -27,7 +27,13 @@ permissions:
   contents: write   # 创建 tag 与 release 所需
 
 jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+    permissions:
+      contents: read
+
   release:
+    needs: verify
     name: Build and Publish Release
     runs-on: windows-latest
 
@@ -38,11 +44,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      # ── 2. 安装 .NET 10 ───────────────────────────────────────
+      # ── 2. 安装 .NET 9 ───────────────────────────────────────
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '9.0.x'
 
       # ── 3. 自动计算下一个版本号 ──────────────────────────────
       # 读取仓库中所有 vX.Y.Z 格式的 tag，找到最大值后根据选择的类型递增

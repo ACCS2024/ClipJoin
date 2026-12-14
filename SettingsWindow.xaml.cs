@@ -1,18 +1,18 @@
 using System;
-using System.IO;
-using System.Net.Http;
-using System.Text;
-using System.Text.Json;
+using System.ComponentModel;
 using System.Threading;
 using System.Windows;
-using System.Windows.Controls;
+using System.Windows.Media;
 using ClipJoin.Services;
 
 namespace ClipJoin
 {
     public partial class SettingsWindow : Window
     {
+        private readonly AppSettings _settings = AppSettings.Load();
         private bool _keyVisible;
+        private bool _closeWhenIdle;
+        private CancellationTokenSource? _testCts;
         private CancellationTokenSource? _redeployCts;
 
         public SettingsWindow()
@@ -22,42 +22,57 @@ namespace ClipJoin
             UpdateFFmpegPathLabel();
         }
 
+        public void ShowAiSettings() => AiTab.IsSelected = true;
+
         private void UpdateFFmpegPathLabel()
         {
-            var path = FFmpegHelper.FindFFmpeg();
-            if (path != null)
-            {
-                var suffix = FFmpegHelper.NeedsLegacyBuild() ? "（兼容模式 · 旧版系统）" : "";
-                FFmpegPathText.Text = $"当前路径：{path}{suffix}";
-            }
-            else
-            {
-                FFmpegPathText.Text = FFmpegHelper.NeedsLegacyBuild()
-                    ? "未检测到 FFmpeg，当前系统需要兼容版，请重新部署"
-                    : "未检测到 FFmpeg，请重新部署";
-            }
+            var ffmpeg = FFmpegHelper.FindFFmpeg() ?? "未找到";
+            var ffprobe = FFmpegHelper.FindFFprobe() ?? "未找到";
+            var suffix = FFmpegHelper.NeedsLegacyBuild() ? "\n当前系统需要兼容版。" : "";
+            FFmpegPathText.Text = $"FFmpeg　{ffmpeg}\nFFprobe　{ffprobe}{suffix}";
         }
 
         private void LoadSettings()
         {
-            var settings = AppSettings.Load();
-            EndpointTextBox.Text = settings.ApiEndpoint;
-            ApiKeyPasswordBox.Password = settings.ApiKey;
-            ApiKeyTextBox.Text = settings.ApiKey;
-            ModelTextBox.Text = settings.Model;
+            EndpointTextBox.Text = _settings.ApiEndpoint;
+            ApiKeyPasswordBox.Password = _settings.ApiKey;
+            ModelTextBox.Text = _settings.Model;
+            ModelHint.Text = $"留空时使用 {AppSettings.DefaultModel}。";
+            CompressCoversBox.IsChecked = _settings.CompressCovers;
+            CoverHint.Text = $"仅处理输出副本。长边最多 {CoverExporter.LongSide} 像素，短边最多 {CoverExporter.ShortSide} 像素，等比缩小，不放大。" +
+                "静态不透明图片可转为 JPEG，动图保留原文件。压缩失败或体积未减小时保留原图。";
 
-            switch (settings.DefaultConflictResolution)
+            switch (_settings.DefaultConflictResolution)
             {
                 case ConflictResolution.Skip:      ConflictSkipRadio.IsChecked      = true; break;
                 case ConflictResolution.Overwrite: ConflictOverwriteRadio.IsChecked = true; break;
                 case ConflictResolution.Rename:    ConflictRenameRadio.IsChecked    = true; break;
                 default:                           ConflictAskRadio.IsChecked       = true; break;
             }
+
+            if (_settings.LoadWarning is { } warning)
+                ShowStatus(warning, false);
         }
 
-        private string GetCurrentApiKey()
+        private bool ReadSettings(bool requireAi)
         {
-            return _keyVisible ? ApiKeyTextBox.Text.Trim() : ApiKeyPasswordBox.Password.Trim();
+            _settings.ApiEndpoint = EndpointTextBox.Text.Trim();
+            _settings.ApiKey = (_keyVisible ? ApiKeyTextBox.Text : ApiKeyPasswordBox.Password).Trim();
+            _settings.Model = string.IsNullOrWhiteSpace(ModelTextBox.Text)
+                ? AppSettings.DefaultModel : ModelTextBox.Text.Trim();
+            _settings.CompressCovers = CompressCoversBox.IsChecked == true;
+            _settings.DefaultConflictResolution = ConflictSkipRadio.IsChecked == true ? ConflictResolution.Skip
+                : ConflictOverwriteRadio.IsChecked == true ? ConflictResolution.Overwrite
+                : ConflictRenameRadio.IsChecked == true ? ConflictResolution.Rename
+                : ConflictResolution.Ask;
+
+            if ((requireAi || _settings.ApiKey.Length > 0) && _settings.GetAiValidationError() is { } error)
+            {
+                ShowAiSettings();
+                ShowStatus(error, false);
+                return false;
+            }
+            return true;
         }
 
         private void ToggleKeyVisibility_Click(object sender, RoutedEventArgs e)
@@ -68,200 +83,167 @@ namespace ClipJoin
                 ApiKeyTextBox.Text = ApiKeyPasswordBox.Password;
                 ApiKeyPasswordBox.Visibility = Visibility.Collapsed;
                 ApiKeyTextBox.Visibility = Visibility.Visible;
-                ToggleKeyBtn.Content = "🙈";
+                ApiKeyTextBox.Focus();
+                ApiKeyTextBox.CaretIndex = ApiKeyTextBox.Text.Length;
+                ToggleKeyBtn.Content = "隐藏";
             }
             else
             {
                 ApiKeyPasswordBox.Password = ApiKeyTextBox.Text;
+                ApiKeyTextBox.Clear();
                 ApiKeyTextBox.Visibility = Visibility.Collapsed;
                 ApiKeyPasswordBox.Visibility = Visibility.Visible;
-                ToggleKeyBtn.Content = "👁";
+                ApiKeyPasswordBox.Focus();
+                ToggleKeyBtn.Content = "显示";
             }
+        }
+
+        private void AiInputChanged(object sender, RoutedEventArgs e)
+        {
+            if (IsLoaded) StatusText.Visibility = Visibility.Collapsed;
         }
 
         private async void TestConnection_Click(object sender, RoutedEventArgs e)
         {
-            var endpoint = EndpointTextBox.Text.Trim();
-            var apiKey = GetCurrentApiKey();
-            var model = ModelTextBox.Text.Trim();
-
-            if (string.IsNullOrEmpty(endpoint) || string.IsNullOrEmpty(apiKey))
+            if (_testCts != null)
             {
-                ShowStatus("请先填写 API 端点和 API Key", false);
+                _testCts.Cancel();
                 return;
             }
+            if (!ReadSettings(requireAi: true)) return;
 
-            TestBtn.IsEnabled = false;
-            TestBtn.Content = "测试中...";
-            ShowStatus("正在测试连接...", true);
+            using var cts = new CancellationTokenSource();
+            _testCts = cts;
+            UpdateButtons();
+            ShowStatus("正在测试连接…", true);
 
             try
             {
-                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
-
-                var requestBody = new
-                {
-                    model = string.IsNullOrEmpty(model) ? "deepseek-v3" : model,
-                    messages = new[]
-                    {
-                        new { role = "user", content = "回复OK" }
-                    },
-                    max_tokens = 10
-                };
-
-                var json = JsonSerializer.Serialize(requestBody);
-                using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
-                {
-                    Content = new StringContent(json, Encoding.UTF8, "application/json")
-                };
-                request.Headers.Add("Authorization", $"Bearer {apiKey}");
-
-                using var response = await client.SendAsync(request);
-                var body = await response.Content.ReadAsStringAsync();
-
-                if (response.IsSuccessStatusCode)
-                {
-                    ShowStatus("✅ 连接成功！API 可正常使用", true);
-                }
-                else
-                {
-                    ShowStatus($"❌ API 返回 {(int)response.StatusCode}，请检查配置", false);
-                }
+                await new AiSortService().TestConnectionAsync(_settings, cts.Token);
+                ShowStatus("连接成功，模型已返回有效内容。", true);
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException)
             {
-                ShowStatus("❌ 连接超时，请检查网络或端点地址", false);
+                ShowStatus(cts.IsCancellationRequested ? "已取消测试。" : "连接超时，请检查网络或端点地址。", false);
             }
             catch (Exception ex)
             {
-                ShowStatus($"❌ {ex.Message}", false);
+                ShowStatus($"连接失败，{ex.Message}", false);
             }
             finally
             {
-                TestBtn.IsEnabled = true;
-                TestBtn.Content = "测试连接";
+                _testCts = null;
+                UpdateButtons();
             }
         }
 
         private void Save_Click(object sender, RoutedEventArgs e)
         {
-            var endpoint = EndpointTextBox.Text.Trim();
-            var apiKey = GetCurrentApiKey();
-            var model = ModelTextBox.Text.Trim();
-
-            if (string.IsNullOrEmpty(endpoint))
-            {
-                ShowStatus("API 端点不能为空", false);
-                return;
-            }
-
-            if (string.IsNullOrEmpty(apiKey))
-            {
-                ShowStatus("API Key 不能为空", false);
-                return;
-            }
-
-            var resolution = ConflictSkipRadio.IsChecked      == true ? ConflictResolution.Skip
-                           : ConflictOverwriteRadio.IsChecked == true ? ConflictResolution.Overwrite
-                           : ConflictRenameRadio.IsChecked    == true ? ConflictResolution.Rename
-                           : ConflictResolution.Ask;
-
-            var settings = new AppSettings
-            {
-                ApiEndpoint = endpoint,
-                ApiKey = apiKey,
-                Model = string.IsNullOrEmpty(model) ? "deepseek-v3" : model,
-                DefaultConflictResolution = resolution
-            };
-
+            if (!ReadSettings(requireAi: false)) return;
             try
             {
-                settings.Save();
+                _settings.Save();
                 DialogResult = true;
-                Close();
             }
             catch (Exception ex)
             {
-                ShowStatus($"保存失败: {ex.Message}", false);
+                ShowStatus($"保存失败，{ex.Message}", false);
             }
         }
 
         private async void RedeployFFmpeg_Click(object sender, RoutedEventArgs e)
         {
-            var result = MessageBox.Show(
-                "将删除本地 FFmpeg 并重新下载安装，过程中无法进行合并操作。\n\n确定继续？",
-                "重新部署 FFmpeg",
-                MessageBoxButton.OKCancel,
-                MessageBoxImage.Warning);
+            if (_redeployCts != null)
+            {
+                CancelDeployment();
+                return;
+            }
+
+            var result = MessageBox.Show(this,
+                "将下载并检查 FFmpeg 和 FFprobe，再替换本地版本。部署完成后立即生效。\n\n确定继续？",
+                "重新部署 FFmpeg", MessageBoxButton.OKCancel, MessageBoxImage.Question);
 
             if (result != MessageBoxResult.OK) return;
 
-            RedeployFFmpegBtn.IsEnabled = false;
+            using var cts = new CancellationTokenSource();
+            _redeployCts = cts;
+            UpdateButtons();
             RedeployProgress.Visibility = Visibility.Visible;
             RedeployStatusText.Visibility = Visibility.Visible;
             RedeployProgress.Value = 0;
-            RedeployStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
-                System.Windows.Media.Color.FromRgb(0xD4, 0x6B, 0x08));
-
-            _redeployCts = new CancellationTokenSource();
+            RedeployStatusText.Foreground = Brushes.DarkGoldenrod;
 
             try
             {
-                // Delete existing ffmpeg directory
-                var ffmpegDir = System.IO.Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "ClipJoin", "ffmpeg");
-
-                if (Directory.Exists(ffmpegDir))
-                {
-                    RedeployStatusText.Text = "正在删除旧版本...";
-                    await System.Threading.Tasks.Task.Run(() => Directory.Delete(ffmpegDir, true));
-                }
-
                 var progress = new Progress<(string message, double percent)>(report =>
                 {
+                    if (_redeployCts != cts || cts.IsCancellationRequested) return;
                     RedeployStatusText.Text = report.message;
                     RedeployProgress.Value = report.percent;
                 });
-
-                await FFmpegHelper.DownloadAndInstallAsync(progress, _redeployCts.Token);
+                await FFmpegHelper.DownloadAndInstallAsync(progress, cts.Token);
 
                 RedeployProgress.Value = 100;
-                RedeployStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
-                    System.Windows.Media.Color.FromRgb(0x52, 0xC4, 0x1A));
-                RedeployStatusText.Text = "✓ FFmpeg 部署成功！";
-                UpdateFFmpegPathLabel();
+                RedeployStatusText.Foreground = Brushes.DarkGreen;
+                RedeployStatusText.Text = "FFmpeg 部署成功。";
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
             {
-                RedeployStatusText.Text = "已取消";
+                RedeployStatusText.Text = "已取消部署。";
             }
             catch (Exception ex)
             {
-                RedeployStatusText.Foreground = new System.Windows.Media.SolidColorBrush(
-                    System.Windows.Media.Color.FromRgb(0xFF, 0x4D, 0x4F));
-                RedeployStatusText.Text = $"部署失败：{ex.Message}";
+                RedeployStatusText.Foreground = Brushes.Firebrick;
+                RedeployStatusText.Text = $"部署失败，{ex.Message}";
             }
             finally
             {
-                RedeployFFmpegBtn.IsEnabled = true;
                 _redeployCts = null;
+                RedeployProgress.Visibility = Visibility.Collapsed;
+                UpdateFFmpegPathLabel();
+                UpdateButtons();
             }
         }
 
-        private void Cancel_Click(object sender, RoutedEventArgs e)
+        private void CancelDeployment()
         {
+            RedeployFFmpegBtn.IsEnabled = false;
+            RedeployStatusText.Text = "正在取消部署…";
             _redeployCts?.Cancel();
-            DialogResult = false;
-            Close();
+        }
+
+        private void UpdateButtons()
+        {
+            OutputTab.IsEnabled = _testCts == null && _redeployCts == null;
+            AiTab.IsEnabled = _redeployCts == null;
+            ToolTab.IsEnabled = _testCts == null;
+            AiFields.IsEnabled = _testCts == null;
+            TestBtn.IsEnabled = _redeployCts == null;
+            TestBtn.Content = _testCts == null ? "测试连接" : "取消测试";
+            RedeployFFmpegBtn.IsEnabled = _testCts == null;
+            RedeployFFmpegBtn.Content = _redeployCts == null ? "重新部署" : "取消部署";
+            SaveBtn.IsEnabled = _testCts == null && _redeployCts == null;
+
+            if (_closeWhenIdle && SaveBtn.IsEnabled)
+                Dispatcher.InvokeAsync(() => { if (IsLoaded) Close(); });
+        }
+
+        protected override void OnClosing(CancelEventArgs e)
+        {
+            base.OnClosing(e);
+            if (e.Cancel || (_testCts == null && _redeployCts == null)) return;
+
+            // Keep the owner disabled until the pending operation releases its resources.
+            e.Cancel = true;
+            _closeWhenIdle = true;
+            _testCts?.Cancel();
+            if (_redeployCts != null) CancelDeployment();
         }
 
         private void ShowStatus(string message, bool success)
         {
             StatusText.Text = message;
-            StatusText.Foreground = success
-                ? new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x52, 0xC4, 0x1A))
-                : new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0x4D, 0x4F));
+            StatusText.Foreground = success ? Brushes.DarkGreen : Brushes.Firebrick;
             StatusText.Visibility = Visibility.Visible;
         }
     }

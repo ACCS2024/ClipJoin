@@ -1,3 +1,5 @@
 <Solution>
   <Project Path="ClipJoin.csproj" />
+  <Project Path="Services/ClipJoin.Core.csproj" />
+  <Project Path="Tests/ClipJoin.Tests.csproj" />
 </Solution>
