@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace ClipJoin.Tests;
 
 public class AudioPlanTests
@@ -33,9 +35,40 @@ public class AudioPlanTests
     }
 }
 
+public class VideoPlanTests
+{
+    private static readonly MediaInfo Video = new("h264", 1, null, null, 1)
+        { Width = 160, Height = 120, PixelFormat = "yuv420p" };
+
+    [Fact]
+    public void MatchingVideosNeedNoEncoder()
+    {
+        var matching = Video with { PixelFormat = "yuv444p" };
+        Assert.Equal(0, VideoPlan.Create([matching, matching]).TranscodeCount);
+    }
+
+    [Fact]
+    public void TiesUseTheFirstEncodableFormatInPlaybackOrder()
+    {
+        var first = Video with { PixelFormat = "yuv420p10le" };
+        var plan = VideoPlan.Create([Video with { Width = 159 }, first, Video, Video with { VideoCodec = "hevc" }]);
+        Assert.Equal(VideoFormat.From(first), plan.Target);
+        Assert.Equal(3, plan.TranscodeCount);
+    }
+
+    [Fact]
+    public void RejectsMixedFormatsWithoutAnEncodableTarget()
+    {
+        Assert.Throws<InvalidOperationException>(() =>
+            VideoPlan.Create([Video with { VideoCodec = "vp9" }, Video with { PixelFormat = "yuv444p" }]));
+    }
+}
+
 /// <summary>Real FFmpeg integration tests, with short generated inputs and no external downloads.</summary>
 public class MediaTests : IDisposable
 {
+    private const string H264 = "libx264 -preset ultrafast";
+    private const string Hevc = "libx265 -preset ultrafast -x265-params pools=none:frame-threads=1:log-level=error";
     private readonly DirectoryInfo _work = Directory.CreateTempSubdirectory("clipjoin tests ' ");
     private readonly string _ffmpeg = FFmpegHelper.FindFFmpeg() ?? throw new InvalidOperationException("需要在 PATH 中安装 FFmpeg");
     private string Output => Path.Combine(_work.FullName, "合并结果.mp4");
@@ -89,11 +122,32 @@ public class MediaTests : IDisposable
         Assert.InRange(info.VideoDuration ?? 0, 1.9, 2.1);
     }
 
-    [Fact]
-    public async Task RejectsMismatchedVideoAndPreservesOriginal()
+    [Theory]
+    [InlineData("158x120", "hevc")]
+    [InlineData("120x160", "h264")]
+    public async Task AdaptsOnlyTheFirstOutlierAndFillsMissingAudio(string size, string targetCodec)
     {
-        var first = await CreateVideoAsync("第一集.mp4");
-        var second = await CreateVideoAsync("第二集.mp4", size: "320x240");
+        var first = await CreateVideoAsync("第一集.mp4", size: size, encoder: Hevc);
+        var matching = await CreateVideoAsync("后续分集.mp4", "-c:a aac -ar 48000 -ac 2",
+            encoder: targetCodec == "hevc" ? Hevc : H264);
+        var log = new List<string>();
+        await MergeAsync([first, matching, matching], log: log.Add);
+
+        Assert.Equal(2, log.Count(line => line.Contains("-c:v copy ")));
+        Assert.Single(log, line => line.Contains("-c:v libx26"));
+        var info = await FFmpegHelper.ProbeMediaAsync(Output);
+        Assert.NotNull(info);
+        Assert.Equal(targetCodec, info.VideoCodec);
+        Assert.Equal(new AudioStreamInfo("aac", "LC", 48000, 2), info.Audio);
+        Assert.InRange(info.AudioDuration ?? 0, 2.8, 3.3);
+        await AssertUniformFramesAsync();
+    }
+
+    [Fact]
+    public async Task UnsupportedMixedVideoPreservesOriginal()
+    {
+        var first = await CreateVideoAsync("第一集.mp4", encoder: "mpeg4");
+        var second = await CreateVideoAsync("第二集.mp4", size: "320x240", encoder: "mpeg4");
         await File.WriteAllTextAsync(Output, "original");
         await Assert.ThrowsAsync<InvalidOperationException>(() => MergeAsync([first, second]));
         await AssertOriginalPreservedAsync();
@@ -162,6 +216,24 @@ public class MediaTests : IDisposable
         Assert.True(started);
     }
 
+    private async Task AssertUniformFramesAsync()
+    {
+        // The MP4 stream header alone cannot detect resolution changes at episode boundaries.
+        var args = $"-v error -select_streams V:0 -show_entries frame=width,height,pix_fmt -of json \"{Output}\"";
+        var lines = new List<string>();
+        var code = await MediaProcess.RunAsync(FFmpegHelper.FindFFprobe()!, args, CancellationToken.None, stdout: lines.Add);
+        Assert.Equal(0, code);
+        using var json = JsonDocument.Parse(string.Join("\n", lines));
+        var frames = json.RootElement.GetProperty("frames");
+        Assert.Equal(75, frames.GetArrayLength());
+        Assert.All(frames.EnumerateArray(), frame =>
+        {
+            Assert.Equal(160, frame.GetProperty("width").GetInt32());
+            Assert.Equal(120, frame.GetProperty("height").GetInt32());
+            Assert.Equal("yuv420p", frame.GetProperty("pix_fmt").GetString());
+        });
+    }
+
     private async Task AssertOriginalPreservedAsync()
     {
         Assert.Equal("original", await File.ReadAllTextAsync(Output));
@@ -169,15 +241,15 @@ public class MediaTests : IDisposable
     }
 
     private Task MergeAsync(List<string> inputs, bool overwrite = true,
-        Action<string, double, string?>? progress = null, CancellationToken token = default) =>
+        Action<string, double, string?>? progress = null, CancellationToken token = default, Action<string>? log = null) =>
         MediaMerger.MergeAsync(_ffmpeg, new MergeGroup { VideoFiles = inputs }, Output, overwrite,
-            progress ?? ((_, _, _) => { }), _ => { }, token);
+            progress ?? ((_, _, _) => { }), log ?? (_ => { }), token);
 
-    private async Task<string> CreateVideoAsync(string name, string? audio = null, string size = "160x120")
+    private async Task<string> CreateVideoAsync(string name, string? audio = null, string size = "160x120", string encoder = H264)
     {
         var file = Path.Combine(_work.FullName, name);
         var sound = audio == null ? "-an" : $"-f lavfi -i sine {audio}";
-        await GenerateAsync($"-f lavfi -i color=s={size}:r=25 {sound} -t 1 -c:v libx264 -threads 1 -preset ultrafast \"{file}\"");
+        await GenerateAsync($"-f lavfi -i color=s={size}:r=25 {sound} -t 1 -c:v {encoder} -threads:v 1 \"{file}\"");
         return file;
     }
 

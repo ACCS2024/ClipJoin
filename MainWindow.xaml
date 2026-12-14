@@ -55,7 +55,7 @@
             </StackPanel>
             <StackPanel>
                 <TextBlock Text="ClipJoin" FontSize="26" FontWeight="Bold"/>
-                <TextBlock Text="按顺序将分集视频合并为 MP4，保留原视频编码，按需统一音频。"
+                <TextBlock Text="按顺序合并为 MP4，优先保留原画质，自动适配音视频参数。"
                            TextWrapping="Wrap" Foreground="#526176" Margin="0,3,0,0"/>
             </StackPanel>
         </DockPanel>

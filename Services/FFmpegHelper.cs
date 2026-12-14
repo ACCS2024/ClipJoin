@@ -319,11 +319,14 @@ public static class FFmpegHelper
         CancellationToken cancellationToken = default) =>
         VerifyTracksAsync(ffmpegPath, filePath, "-vn -map 0:a:0", cancellationToken);
 
-    // Reading the video packets in the same pass catches truncated fast-start MP4 files.
-    // The video stays compressed. Only the audio is decoded.
+    // Decode across encoder changes for adapted groups. Keep the TS time base to avoid
+    // rounding adjacent timestamps to the same frame at a segment boundary.
     internal static Task<AudioVerifyResult> VerifyMediaAsync(
-        string ffmpegPath, string filePath, CancellationToken cancellationToken) =>
-        VerifyTracksAsync(ffmpegPath, filePath, "-map 0:V:0 -c:v copy -map 0:a:0?", cancellationToken);
+        string ffmpegPath, string filePath, bool decodeVideo, CancellationToken cancellationToken)
+    {
+        var video = decodeVideo ? "-enc_time_base:v 1:90000" : "-c:v copy";
+        return VerifyTracksAsync(ffmpegPath, filePath, $"-map 0:V:0 {video} -map 0:a:0?", cancellationToken);
+    }
 
     private static async Task<AudioVerifyResult> VerifyTracksAsync(
         string ffmpegPath, string filePath, string mapping, CancellationToken cancellationToken)

@@ -25,6 +25,7 @@ internal static class MediaMerger
 
         report($"正在分析 {files.Count} 个文件...", 0, null);
         var infos = await ProbeAllAsync(files, cancellationToken);
+        var videoPlan = VideoPlan.Create(infos);
         var expectedDuration = infos.All(i => i.Duration > 0) ? infos.Sum(i => i.Duration) : 0;
         var audios = infos.Select(i => i.Audio).ToList();
         var plan = AudioPlan.Create(audios);
@@ -34,7 +35,14 @@ internal static class MediaMerger
         log($"  输出文件: {outputFile}");
         log(expectedDuration > 0 ? $"  总时长: {expectedDuration:F2} 秒" : "  总时长未知");
         for (int i = 0; i < files.Count; i++)
-            log($"    [{i + 1,3}] {Path.GetFileName(files[i])}: {DescribeVideo(infos[i])}，{audios[i]?.ToString() ?? "无音轨"}");
+            log($"    [{i + 1,3}] {Path.GetFileName(files[i])}: {VideoFormat.From(infos[i])}，{audios[i]?.ToString() ?? "无音轨"}");
+        if (videoPlan.TranscodeCount > 0)
+        {
+            var message = $"视频参数不一致，自动统一为 {videoPlan.Target}，" +
+                $"{files.Count - videoPlan.TranscodeCount} 集直接复制，{videoPlan.TranscodeCount} 集重编码。";
+            log($"  视频方案: {message}");
+            report("正在统一视频参数...", 0, message);
+        }
         log(copySingle ? "  单文件 MP4 原样复制" : $"  音频方案: {plan.Summary}");
 
         // The part file must be unique and on the destination volume, including for a single input.
@@ -69,12 +77,12 @@ internal static class MediaMerger
                 }
                 else
                 {
-                    await ConcatVideosAsync(ffmpegPath, files, infos, plan, expectedDuration, tempDir!.FullName,
+                    await ConcatVideosAsync(ffmpegPath, files, infos, videoPlan.Target, plan, expectedDuration, tempDir!.FullName,
                         partFile, produced, report, log, cancellationToken);
                 }
 
-                report("正在校验合并结果...", Mp4PhaseEnd, null);
-                var problem = await VerifyMergedFileAsync(ffmpegPath, partFile, infos[0], plan.HasAudio,
+                report(videoPlan.TranscodeCount > 0 ? "正在逐帧校验合并结果..." : "正在校验合并结果...", Mp4PhaseEnd, null);
+                var problem = await VerifyMergedFileAsync(ffmpegPath, partFile, videoPlan, plan.HasAudio,
                     expectedDuration, cancellationToken);
                 if (problem == null) break;
 
@@ -108,9 +116,6 @@ internal static class MediaMerger
         }
     }
 
-    private static string DescribeVideo(MediaInfo info) =>
-        $"{info.VideoCodec} {info.Width}×{info.Height} {info.PixelFormat}";
-
     private static async Task<MediaInfo[]> ProbeAllAsync(IReadOnlyList<string> files, CancellationToken cancellationToken)
     {
         var infos = new MediaInfo[files.Count];
@@ -128,17 +133,6 @@ internal static class MediaMerger
             infos[index] = info;
         });
 
-        // A single MP4 track cannot reliably represent different stream configurations.
-        var first = infos[0];
-        for (int i = 1; i < infos.Length; i++)
-        {
-            var info = infos[i];
-            if (first.VideoCodec != info.VideoCodec || first.Width != info.Width || first.Height != info.Height ||
-                first.PixelFormat != info.PixelFormat)
-                throw new InvalidOperationException(
-                    $"视频参数不一致，无法无损合并。请先统一编码、分辨率和像素格式。{Path.GetFileName(files[0])} " +
-                    $"({DescribeVideo(first)})，{Path.GetFileName(files[i])} ({DescribeVideo(info)})");
-        }
         return infos;
     }
 
@@ -146,6 +140,7 @@ internal static class MediaMerger
         string ffmpegPath,
         IReadOnlyList<string> files,
         MediaInfo[] infos,
+        VideoFormat videoTarget,
         AudioPlan plan,
         double totalDuration,
         string tempDir,
@@ -161,7 +156,7 @@ internal static class MediaMerger
         var mergedTs = Path.Combine(tempDir, "merged.ts");
 
         report("正在转换为 TS 格式...", 0, plan.AdjustedCount > 0 ? $"[{DateTime.Now:HH:mm:ss}] {plan.Summary}" : null);
-        await BuildSegmentsAsync(ffmpegPath, files, infos, plan, tsFiles, produced, log, report, cancellationToken);
+        await BuildSegmentsAsync(ffmpegPath, files, infos, videoTarget, plan, tsFiles, produced, log, report, cancellationToken);
 
         // Only generated ASCII filenames go into the list. FFmpeg resolves them relative to the list file.
         var lines = tsFiles.Select(file => $"file '{Path.GetFileName(file)}'");
@@ -184,6 +179,7 @@ internal static class MediaMerger
         string ffmpegPath,
         IReadOnlyList<string> files,
         MediaInfo[] infos,
+        VideoFormat videoTarget,
         AudioPlan plan,
         IReadOnlyList<string> tsFiles,
         AudioAction?[] produced,
@@ -218,11 +214,21 @@ internal static class MediaMerger
             if (produced[i] != action || !File.Exists(tsFiles[i]))
             {
                 var src = files[i];
-                var args = BuildSegmentArgs(src, tsFiles[i], infos[i], action, plan.Target);
-                lock (fractions) log($"  TS[{i + 1}/{count}] {action,-9}: {ffmpegPath} {args}");
+                var transcode = VideoFormat.From(infos[i]) != videoTarget;
+                var args = BuildSegmentArgs(src, tsFiles[i], infos[i], transcode ? videoTarget : null, action, plan.Target);
+                var video = transcode ? "视频重编码" : "视频复制";
+                lock (fractions) log($"  TS[{i + 1}/{count}] {video}，音频 {action}: {ffmpegPath} {args}");
                 await RunFFmpegAsync(ffmpegPath, args, infos[i].Duration,
                     fraction => Update(i, Math.Min(fraction, 0.999)),
-                    $"转换 TS 失败: {Path.GetFileName(src)}", token);
+                    $"{(transcode ? "统一视频参数" : "转换 TS")}失败: {Path.GetFileName(src)}", token);
+                if (transcode)
+                {
+                    // An encoder can silently substitute a different pixel format. The MP4
+                    // header alone would miss such a change in a later episode.
+                    var segment = await FFmpegHelper.ProbeMediaAsync(tsFiles[i], token);
+                    if (segment == null || VideoFormat.From(segment) != videoTarget)
+                        throw new InvalidOperationException($"转码结果不符合目标规格 {videoTarget}：{Path.GetFileName(src)}");
+                }
                 produced[i] = action;
             }
             Update(i, 1);
@@ -233,11 +239,31 @@ internal static class MediaMerger
         $"-c:a aac -b:a {target.BitrateKbps}k -ar {target.SampleRate} -ac {target.Channels} " +
         "-af aresample=async=1:first_pts=0";
 
-    private static string BuildSegmentArgs(string src, string tsFile, MediaInfo info, AudioAction action, AudioTarget? target)
+    private static string EncodeVideo(VideoFormat target)
     {
-        var bsf = FFmpegHelper.GetMp4ToAnnexBFilter(info.VideoCodec);
-        var bsfArg = bsf != null ? $"-bsf:v {bsf} " : "";
-        var input = $"-xerror -i \"{src}\" ";
+        var scale = $"scale={target.Width}:{target.Height}:force_original_aspect_ratio=decrease:force_divisible_by=2";
+        var pad = $"pad={target.Width}:{target.Height}:(ow-iw)/2:(oh-ih)/2,setsar=1";
+        // Several segments can be encoded in parallel. Bound x265's separate worker pool too.
+        var encoder = target.Codec == "hevc"
+            ? "libx265 -crf 21 -x265-params pools=2:frame-threads=2:log-level=error"
+            : "libx264 -crf 18";
+        return $"-vf \"{scale},{pad}\" -c:v {encoder} -threads:v 2 -preset veryfast -pix_fmt {target.PixelFormat}";
+    }
+
+    private static string BuildSegmentArgs(string src, string tsFile, MediaInfo info, VideoFormat? transcodeTo,
+        AudioAction action, AudioTarget? target)
+    {
+        var video = "-c:v copy";
+        var input = "-xerror ";
+        if (transcodeTo is { } format)
+        {
+            input += "-threads:v 2 -filter_threads 2 ";
+            video = EncodeVideo(format);
+        }
+        else if (FFmpegHelper.GetMp4ToAnnexBFilter(info.VideoCodec) is { } bsf)
+            video += $" -bsf:v {bsf}";
+
+        input += $"-i \"{src}\" ";
         var audio = "-map 0:a:0? -c:a copy";
 
         if (action == AudioAction.Transcode && target != null)
@@ -249,13 +275,13 @@ internal static class MediaMerger
             audio = $"-map 1:a:0 -c:a aac -b:a {target.BitrateKbps}k -shortest";
         }
 
-        return $"{input}-map 0:V:0 -c:v copy {bsfArg}{audio} -sn -dn -f mpegts -y \"{tsFile}\"";
+        return $"{input}-map 0:V:0 {video} {audio} -sn -dn -f mpegts -y \"{tsFile}\"";
     }
 
     private static async Task<string?> VerifyMergedFileAsync(
         string ffmpegPath,
         string file,
-        MediaInfo reference,
+        VideoPlan videoPlan,
         bool hasAudio,
         double expectedDuration,
         CancellationToken cancellationToken)
@@ -263,7 +289,10 @@ internal static class MediaMerger
         var info = await FFmpegHelper.ProbeMediaAsync(file, cancellationToken);
         if (info == null || info.Duration <= 0)
             return "无法读取合并结果或结果时长无效";
-        if (info.VideoCodec != reference.VideoCodec || info.Width != reference.Width || info.Height != reference.Height)
+        var reference = videoPlan.Target;
+        var decodeVideo = videoPlan.TranscodeCount > 0;
+        if (info.VideoCodec != reference.Codec || info.Width != reference.Width || info.Height != reference.Height ||
+            (decodeVideo && info.PixelFormat != reference.PixelFormat))
             return "合并结果缺少有效视频流或视频参数发生改变";
 
         if (expectedDuration > 0 && Math.Abs(info.Duration - expectedDuration) > Math.Max(1.0, expectedDuration * 0.02))
@@ -278,9 +307,9 @@ internal static class MediaMerger
                 return $"音视频时长不一致（视频 {info.VideoDuration:F1}s，音频 {info.AudioDuration:F1}s）";
         }
 
-        var decode = await FFmpegHelper.VerifyMediaAsync(ffmpegPath, file, cancellationToken);
+        var decode = await FFmpegHelper.VerifyMediaAsync(ffmpegPath, file, decodeVideo, cancellationToken);
         if (!decode.Ok)
-            return $"读取视频或解码音频出错（退出码 {decode.ExitCode}，{decode.ErrorLines} 行错误，首条: {Truncate(decode.FirstError, 120)}）";
+            return $"音视频校验出错（退出码 {decode.ExitCode}，{decode.ErrorLines} 行错误，首条: {Truncate(decode.FirstError, 120)}）";
 
         return null;
     }

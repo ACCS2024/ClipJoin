@@ -21,14 +21,14 @@
 
 - `ClipJoin.csproj` 负责 WPF 显示、用户选择及操作生命周期。手动排序直接返回新的分析结果，取消不会更改原列表。
 - `Services/ClipJoin.Core.csproj` 独立于 WPF。`FolderScanner` 发现分组，`MergePlan` 记录用户检查过的输出路径，`VideoMergeService` 负责批次调度与统计。
-- `MediaMerger` 处理单组视频，`AudioPlan` 判断音轨策略，`MediaProcess` 负责子进程的输出与取消。`CoverExporter` 仅在视频成功后生成封面副本。
+- `MediaMerger` 处理单组视频，`VideoPlan` 和 `AudioPlan` 分别选择视频和音频的目标规格，`MediaProcess` 负责子进程的输出与取消。`CoverExporter` 仅在视频成功后生成封面副本。
 - `Tests/ClipJoin.Tests.csproj` 直接引用核心项目。Windows 构建另引用桌面程序，用独立 STA 线程加载窗口并操作控件。拉取请求和手动发布流程会调用验证工作流。
 
 ## 本地验证与限制
 
 - Linux 环境下完成 Release 编译、核心回归、Windows 测试代码交叉编译及 win-x64 自包含单文件打包。媒体回归使用 FFmpeg 5.1.9 生成本地素材。AI 通过模拟 HTTP 响应验证。
 - 生成的 1080 × 1620 JPEG 样本为 721,544 字节。通过桌面程序所用的批处理服务，开启压缩后为 540 × 810、31,813 字节，关闭压缩后与原图 SHA-256 一致。此结果只代表该样本，实际大小与画面和编码有关。
-- 尚未在 Windows 上实际运行窗口、DPAPI 写入或联网安装器，也没有调用真实 AI 服务。视频检查会读取压缩视频包、完整解码所选音轨，不会逐帧解码视频。
+- 尚未在 Windows 上实际运行窗口、DPAPI 写入或联网安装器，也没有调用真实 AI 服务。视频检查会读取压缩视频包、完整解码所选音轨，对涉及视频转码的组还会完整解码视频。
 
 ## Windows 手动回归清单
 
