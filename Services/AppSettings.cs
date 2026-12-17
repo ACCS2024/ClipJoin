@@ -18,6 +18,7 @@ public class AppSettings
     public string ApiKey { get; set; } = "";
     public string Model { get; set; } = DefaultModel;
     public bool CompressCovers { get; set; } = true;
+    public int MaxConcurrentGroups { get; set; }
     public ConflictResolution DefaultConflictResolution { get; set; } = ConflictResolution.Ask;
 
     private static readonly string SettingsFile = Path.Combine(
@@ -59,6 +60,9 @@ public class AppSettings
             };
             if (root.TryGetProperty(nameof(CompressCovers), out var compress) && compress.ValueKind == JsonValueKind.False)
                 settings.CompressCovers = false;
+            if (root.TryGetProperty(nameof(MaxConcurrentGroups), out var groups) &&
+                groups.ValueKind == JsonValueKind.Number && groups.TryGetInt32(out int count) && count is 1 or 2)
+                settings.MaxConcurrentGroups = count;
             if (root.TryGetProperty(nameof(DefaultConflictResolution), out var resolution)
                 && resolution.ValueKind is JsonValueKind.Number or JsonValueKind.String
                 && !resolution.ToString().Contains(',')
@@ -129,6 +133,7 @@ public class AppSettings
             ProtectedApiKey = protectedKey,
             Model,
             CompressCovers,
+            MaxConcurrentGroups,
             DefaultConflictResolution = DefaultConflictResolution.ToString()
         }, JsonOptions);
 

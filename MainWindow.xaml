@@ -94,8 +94,18 @@
                          AutomationProperties.Name="输出文件夹" ToolTip="留空时自动生成同级目录"/>
                 <Button Grid.Row="1" Grid.Column="2" Content="浏览" Style="{StaticResource CompactButton}"
                         AutomationProperties.Name="浏览输出目录" Margin="8,8,0,0" Click="BrowseOutput_Click"/>
-                <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,8,0,0" Style="{StaticResource Hint}"
-                           Text="留空时自动生成同级目录，例如「短剧_out」。每个含视频的一级子目录单独合并。"/>
+                <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,8,0,0"
+                           Text="留空时自动生成同级目录，例如「短剧_out」。每个含视频的一级子目录单独合并。">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Visibility, ElementName=ProgressSection}" Value="Visible">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
             </Grid>
         </Border>
 
@@ -115,34 +125,57 @@
             <TextBlock x:Name="OrderLabel" Text="自然排序" Style="{StaticResource Hint}"/>
         </DockPanel>
 
-        <Border Grid.Row="4" x:Name="ProgressSection" Visibility="Collapsed" Style="{StaticResource Card}" Margin="0,0,0,12">
-            <StackPanel>
-                <DockPanel Margin="0,0,0,4">
-                    <TextBlock x:Name="TimeText" DockPanel.Dock="Right" Style="{StaticResource Hint}" Margin="10,0,0,0"/>
-                    <TextBlock x:Name="StatusText" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis"/>
-                </DockPanel>
-                <TextBlock x:Name="CurrentTaskText" Style="{StaticResource Hint}" Margin="0,0,0,6"/>
-                <Grid>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="46"/>
-                    </Grid.ColumnDefinitions>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
-                    <TextBlock Text="当前任务" Style="{StaticResource Hint}"/>
-                    <ProgressBar Grid.Column="1" x:Name="FolderProgressBar" Height="10" Maximum="100" Margin="12,0,0,0"
-                                 AutomationProperties.Name="当前任务进度" Foreground="#1261CE" Background="#EEF1F5"/>
-                    <TextBlock x:Name="FolderPercentText" Grid.Column="2" Style="{StaticResource Hint}" TextAlignment="Right"/>
-                    <TextBlock Grid.Row="1" Text="总进度" Style="{StaticResource Hint}" Margin="0,5,0,0"/>
-                    <ProgressBar Grid.Row="1" Grid.Column="1" x:Name="TotalProgressBar" Height="10" Maximum="100"
-                                 Margin="12,5,0,0" AutomationProperties.Name="总进度" Foreground="#228257" Background="#EEF1F5"/>
-                    <TextBlock x:Name="TotalPercentText" Grid.Row="1" Grid.Column="2" Style="{StaticResource Hint}"
-                               Margin="0,5,0,0" TextAlignment="Right"/>
-                </Grid>
-            </StackPanel>
+        <Border Grid.Row="4" x:Name="ProgressSection" Visibility="Collapsed" Style="{StaticResource Card}"
+                Padding="16,9" Margin="0,0,0,10">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="155">
+                <StackPanel>
+                    <DockPanel>
+                        <TextBlock x:Name="TimeText" DockPanel.Dock="Right" Style="{StaticResource Hint}" Margin="10,0,0,0"/>
+                        <TextBlock x:Name="StatusText" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis"
+                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                    </DockPanel>
+                    <DockPanel x:Name="TotalBarRow" Margin="0,4,0,0">
+                        <TextBlock x:Name="TotalLabel" Style="{StaticResource Hint}" Margin="0,0,10,0"/>
+                        <TextBlock x:Name="TotalPercentText" DockPanel.Dock="Right" Style="{StaticResource Hint}" Width="46" TextAlignment="Right"/>
+                        <ProgressBar x:Name="TotalProgressBar" Height="9" Maximum="100" Foreground="#228257" Background="#EEF1F5"
+                                     AutomationProperties.LabeledBy="{Binding ElementName=TotalLabel}"/>
+                    </DockPanel>
+                    <ItemsControl x:Name="ActiveTasks" AutomationProperties.Name="正在处理的任务">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border BorderThickness="0,1,0,0" BorderBrush="#E3E8EF" Padding="0,6,0,0" Margin="0,6,0,0">
+                                    <StackPanel>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto" MaxWidth="222"/>
+                                                <ColumnDefinition Width="0.5*"/>
+                                                <ColumnDefinition Width="46"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="{Binding Name}" ToolTip="{Binding Name}" TextTrimming="CharacterEllipsis"
+                                                       FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="1" Text="{Binding Stage}" ToolTip="{Binding Stage}"
+                                                       Margin="10,0" Style="{StaticResource Hint}"/>
+                                            <ProgressBar Grid.Column="2" Value="{Binding Percent, Mode=OneWay}" Height="8" Maximum="100"
+                                                         AutomationProperties.Name="{Binding Name}" Foreground="#1261CE" Background="#EEF1F5"/>
+                                            <TextBlock Grid.Column="3" Text="{Binding PercentText}" Style="{StaticResource Hint}" TextAlignment="Right"/>
+                                        </Grid>
+                                        <TextBlock x:Name="Info" Text="{Binding Details}" Margin="0,2,0,0"
+                                                   Style="{StaticResource Hint}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+                                <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding MayTimeout}" Value="True">
+                                        <Setter TargetName="Info" Property="Foreground" Value="#A14200"/>
+                                    </DataTrigger>
+                                </DataTemplate.Triggers>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <TextBlock x:Name="CurrentTaskText" Style="{StaticResource Hint}" Margin="0,4,0,0"
+                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                </StackPanel>
+            </ScrollViewer>
         </Border>
 
         <Border Grid.Row="5" Style="{StaticResource Card}" Padding="14,8,10,10">

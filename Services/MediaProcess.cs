@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 
@@ -8,6 +9,14 @@ namespace ClipJoin.Services;
 /// <summary>Runs FFmpeg or FFprobe and drains both pipes before callers clean up their files.</summary>
 internal static class MediaProcess
 {
+    public static void ReadProgress(string line, Action<double>? onSeconds)
+    {
+        const string key = "out_time_us=";
+        if (onSeconds != null && line.StartsWith(key, StringComparison.Ordinal) &&
+            long.TryParse(line.AsSpan(key.Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out var us))
+            onSeconds(Math.Max(us, 0) / 1_000_000.0);
+    }
+
     public static async Task<int> RunAsync(
         string executable,
         string arguments,

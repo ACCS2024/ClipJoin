@@ -47,6 +47,16 @@
                                Foreground="#555" HorizontalAlignment="Center"/>
                     <TextBlock Text="失败" FontSize="12" Foreground="#555" HorizontalAlignment="Center"/>
                 </StackPanel>
+                <StackPanel x:Name="TimeoutSection" HorizontalAlignment="Center" Visibility="Collapsed">
+                    <TextBlock x:Name="TimeoutCount" FontSize="22" FontWeight="Bold"
+                               Foreground="#A14200" HorizontalAlignment="Center"/>
+                    <TextBlock Text="超时" FontSize="12" Foreground="#555" HorizontalAlignment="Center"/>
+                </StackPanel>
+                <StackPanel x:Name="NotStartedSection" HorizontalAlignment="Center" Visibility="Collapsed">
+                    <TextBlock x:Name="NotStartedCount" FontSize="22" FontWeight="Bold"
+                               Foreground="#555" HorizontalAlignment="Center"/>
+                    <TextBlock Text="未开始" FontSize="12" Foreground="#555" HorizontalAlignment="Center"/>
+                </StackPanel>
             </UniformGrid>
         </Border>
 
@@ -60,7 +70,7 @@
             <TextBox x:Name="DetailsText" Grid.Row="1" FontSize="13" IsReadOnly="True" Padding="8"
                      MaxHeight="280" Background="White" BorderBrush="#D9D9D9" Foreground="#6A2500"
                      VerticalScrollBarVisibility="Auto" TextWrapping="Wrap"
-                     AutomationProperties.Name="失败任务和提醒"/>
+                     AutomationProperties.Name="失败、超时、未开始的任务和提醒"/>
         </Grid>
 
         <Border Grid.Row="3" Background="White" BorderBrush="#E8E8E8" BorderThickness="0,1,0,0"

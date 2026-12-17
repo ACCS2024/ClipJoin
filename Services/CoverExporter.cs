@@ -10,6 +10,7 @@ internal sealed record CoverResult(string Path, long OriginalBytes, long OutputB
 /// <summary>Build one publishable cover next to the video. Never modify the source or replace another cover.</summary>
 internal static class CoverExporter
 {
+    private static readonly object PublishGate = new();
     internal const int LongSide = 810;
     internal const int ShortSide = 540;
     private const int TargetBytes = 150 * 1024;
@@ -54,15 +55,22 @@ internal static class CoverExporter
             var bytes = new FileInfo(temp).Length;
             var stem = prefix + Path.GetFileNameWithoutExtension(source);
             var ext = encodedExtension ?? extension;
-            var dest = Path.Combine(outputDirectory, stem + ext);
-            for (var i = 1; Path.Exists(dest); i++)
+            // Only serialize name allocation and the final rename, never compression or copying.
+            lock (PublishGate)
             {
-                token.ThrowIfCancellationRequested();
-                dest = Path.Combine(outputDirectory, $"{stem}_{i}{ext}");
+                for (var i = 0; ; i++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var dest = Path.Combine(outputDirectory, i == 0 ? stem + ext : $"{stem}_{i}{ext}");
+                    if (Path.Exists(dest)) continue;
+                    try
+                    {
+                        File.Move(temp, dest);
+                        return new CoverResult(dest, originalBytes, bytes, warning);
+                    }
+                    catch (IOException) when (Path.Exists(dest) && File.Exists(temp)) { }
+                }
             }
-            token.ThrowIfCancellationRequested();
-            File.Move(temp, dest);
-            return new CoverResult(dest, originalBytes, bytes, warning);
         }
         finally
         {

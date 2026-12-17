@@ -55,6 +55,19 @@
             <TabItem x:Name="OutputTab" Header="合并输出">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
                     <StackPanel Margin="16">
+                        <DockPanel>
+                            <TextBlock Text="同时合并" Style="{StaticResource SectionTitle}" Margin="0,0,12,0"
+                                       VerticalAlignment="Center"/>
+                            <ComboBox x:Name="ConcurrentGroupsBox" AutomationProperties.Name="同时合并的部数"
+                                      HorizontalAlignment="Left" MinWidth="142" Padding="6,4">
+                                <ComboBoxItem Content="自动（推荐）"/>
+                                <ComboBoxItem Content="1 部"/>
+                                <ComboBoxItem Content="2 部"/>
+                            </ComboBox>
+                        </DockPanel>
+                        <TextBlock Style="{StaticResource Hint}"
+                                   Text="自动按 CPU 选择，最多同时处理两部。若硬盘繁忙可选 1 部，片内的分集仍会并行处理。"/>
+                        <Border BorderBrush="#E8E8E8" BorderThickness="0,1,0,0" Margin="0,0,0,16"/>
                         <TextBlock Text="封面图片" Style="{StaticResource SectionTitle}"/>
                         <CheckBox x:Name="CompressCoversBox" Content="自动压缩输出封面"
                                   VerticalContentAlignment="Center" Padding="6,0,0,0" Cursor="Hand"/>

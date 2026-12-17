@@ -96,6 +96,17 @@ public sealed class CoverTests : IDisposable
     }
 
     [Fact]
+    public async Task SimultaneousPublicationDoesNotOverwriteACover()
+    {
+        var original = Path.Combine(_input.FullName, "cover.jpg");
+        await File.WriteAllTextAsync(original, "photo");
+        var copies = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Export(original, false)));
+        Assert.Equal(8, copies.Select(r => r.Path).Distinct().Count());
+        Assert.All(copies, r => Assert.Equal("photo", File.ReadAllText(r.Path)));
+        Assert.Empty(_output.GetFiles("*.part"));
+    }
+
+    [Fact]
     public async Task CancellationDoesNotPublishOrCopyFallback()
     {
         var path = await GenerateAsync("poster.jpg", "testsrc2=s=1080x1620");

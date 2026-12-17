@@ -14,14 +14,17 @@ public sealed class SettingsTests : IDisposable
     {
         var settings = AppSettings.Load(PathToSettings);
         Assert.True(settings.CompressCovers);
+        Assert.Equal(0, settings.MaxConcurrentGroups);
         Assert.Equal(ConflictResolution.Ask, settings.DefaultConflictResolution);
         Assert.False(settings.IsConfigured);
 
         settings.CompressCovers = false;
+        settings.MaxConcurrentGroups = 1;
         settings.DefaultConflictResolution = ConflictResolution.Rename;
         settings.Save(PathToSettings);
         settings = AppSettings.Load(PathToSettings);
         Assert.False(settings.CompressCovers);
+        Assert.Equal(1, settings.MaxConcurrentGroups);
         Assert.Equal(ConflictResolution.Rename, settings.DefaultConflictResolution);
         Assert.False(settings.IsConfigured);
 
@@ -35,8 +38,9 @@ public sealed class SettingsTests : IDisposable
     public void InvalidPreferencesDoNotOptIntoOverwriteOrDisableCompression()
     {
         File.WriteAllText(PathToSettings,
-            """{"DefaultConflictResolution":99,"Model":null,"ApiEndpoint":null,"CompressCovers":"unknown"}""");
+            """{"DefaultConflictResolution":99,"Model":null,"ApiEndpoint":null,"CompressCovers":"unknown","MaxConcurrentGroups":999}""");
         var settings = AppSettings.Load(PathToSettings);
+        Assert.Equal(0, settings.MaxConcurrentGroups);
         Assert.Equal(ConflictResolution.Ask, settings.DefaultConflictResolution);
         Assert.Equal(AppSettings.DefaultModel, settings.Model);
         Assert.False(settings.IsConfigured);

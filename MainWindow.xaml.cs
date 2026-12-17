@@ -6,6 +6,7 @@ using System.Windows.Documents;
 using System.Windows.Media;
 using ClipJoin.Services;
 using Microsoft.Win32;
+using static ClipJoin.Services.VideoMergeService;
 
 namespace ClipJoin;
 
@@ -254,7 +255,7 @@ public partial class MainWindow : Window
             try
             {
                 summary = await Task.Run(() => _mergeService.MergeAsync(plan, progress, resolution.Value, token,
-                    settings.CompressCovers), token);
+                    settings.CompressCovers, settings.MaxConcurrentGroups), token);
             }
             finally
             {
@@ -262,7 +263,10 @@ public partial class MainWindow : Window
                 if (!_closing && Directory.Exists(plan.OutputPath)) OpenOutputBtn.Visibility = Visibility.Visible;
             }
             if (_closing) return;
-            FooterText.Text = $"成功 {summary.SucceededCount}，跳过 {summary.SkippedCount}，失败 {summary.Failed.Count}";
+            FooterText.Text = $"成功 {summary.SucceededCount}，跳过 {summary.SkippedCount}，" +
+                $"失败 {summary.Failed.Count - summary.TimedOutCount - summary.NotStartedCount}";
+            if (summary.TimedOutCount > 0) FooterText.Text += $"，超时 {summary.TimedOutCount}";
+            if (summary.NotStartedCount > 0) FooterText.Text += $"，未开始 {summary.NotStartedCount}";
             new MergeResultDialog(summary, plan.OutputPath) { Owner = this }.ShowDialog();
         });
 
@@ -288,17 +292,80 @@ public partial class MainWindow : Window
 
     private void UpdateProgress(MergeProgress p)
     {
+        var preflight = p.IsPreflight && p.TotalFiles > 0;
+        var running = !p.IsComplete && !preflight && p.BatchTimeLimit > TimeSpan.Zero;
+        var percent = preflight && p.TotalFiles > 0 ? 100.0 * p.PreflightProcessed / p.TotalFiles : p.TotalPercent;
+        TotalBarRow.Visibility = preflight || running ? Visibility.Visible : Visibility.Collapsed;
+        TotalLabel.Text = preflight ? "预检进度" : "总进度";
+        TotalProgressBar.Value = Math.Clamp(percent, 0, 100);
+        TotalPercentText.Text = PercentText(TotalProgressBar.Value);
+
         StatusText.Text = p.StatusMessage;
-        CurrentTaskText.Text = p.CurrentTask;
-        FolderProgressBar.Value = p.FolderPercent;
-        FolderPercentText.Text = $"{p.FolderPercent:F0}%";
-        TotalProgressBar.Value = p.TotalPercent;
-        TotalPercentText.Text = $"{p.TotalPercent:F0}%";
-        var remaining = p.EstimatedRemaining > TimeSpan.Zero ? VideoMergeService.FormatTimeSpan(p.EstimatedRemaining) : "--";
-        TimeText.Text = $"已用 {VideoMergeService.FormatTimeSpan(p.Elapsed)}　预计剩余 {remaining}";
-        FooterText.Text = $"已处理 {p.CompletedFolders}/{p.TotalFolders} 个任务";
+        TimeText.Text = p.IsComplete ? $"总耗时 {FormatTimeSpan(p.Elapsed)}" : "";
+        TimeText.ClearValue(TextBlock.ForegroundProperty);
+        if (preflight)
+        {
+            StatusText.Text = $"正在分析视频　{p.PreflightProcessed} / {p.TotalFiles}";
+            TimeText.Text = $"预检已用 {FormatTimeSpan(p.Elapsed)}";
+        }
+        else if (running)
+        {
+            var duration = p.BatchDuration > TimeSpan.Zero ? $"整批共 {MediaLength(p.BatchDuration)}" : "整批时长未知";
+            StatusText.Text = $"{duration}　时限 {FormatTimeSpan(p.BatchTimeLimit)}";
+            var remaining = p.EstimatedRemaining > TimeSpan.Zero
+                ? $"预计剩余 {FormatTimeSpan(p.EstimatedRemaining)}" : "正在估算剩余时间";
+            TimeText.Text = $"已用 {FormatTimeSpan(p.BatchElapsed)}　{remaining}";
+            if (p.EstimatedRemaining > p.BatchTimeLimit - p.BatchElapsed)
+            {
+                TimeText.Text += "　预计超时";
+                TimeText.Foreground = Brushes.Firebrick;
+            }
+        }
+
+        // Each snapshot contains all active groups in queue order. Keep the two rows
+        // stable even when FFmpeg reports alternating progress from different groups.
+        while (ActiveTasks.Items.Count > p.ActiveGroups.Count)
+            ActiveTasks.Items.RemoveAt(ActiveTasks.Items.Count - 1);
+        for (int i = 0; i < p.ActiveGroups.Count; i++)
+        {
+            var row = DescribeTask(p.ActiveGroups[i]);
+            if (i == ActiveTasks.Items.Count) ActiveTasks.Items.Add(row);
+            else if (!row.Equals(ActiveTasks.Items[i])) ActiveTasks.Items[i] = row;
+        }
+        CurrentTaskText.Text = p.ActiveGroups.Count == 0 ? p.CurrentTask : "";
+        CurrentTaskText.Visibility = CurrentTaskText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        FooterText.Text = p.IsPreflight ? "正在检查素材，预检不占合并时限" :
+            $"已处理 {p.CompletedFolders}/{p.TotalFolders} 个任务" +
+            (p.ActiveGroups.Count > 1 ? $"　并发处理 {p.ActiveGroups.Count} 部" : "");
         if (!string.IsNullOrEmpty(p.LogMessage)) AppendLog(p.LogMessage, p.IsGroupError);
     }
+
+    private sealed record TaskDisplay(string Name, string Stage, double Percent, string PercentText,
+        string Details, bool MayTimeout);
+
+    private static TaskDisplay DescribeTask(ActiveMerge task)
+    {
+        var duration = task.Duration > TimeSpan.Zero ? $"本片共 {MediaLength(task.Duration)}" : "本片时长未知";
+        var video = task.VideoTranscodeCount == 0 ? "视频直接复制" : $"{task.VideoTranscodeCount} 集视频需转码，时长未知";
+        if (task.TranscodeDuration > TimeSpan.Zero)
+        {
+            var estimate = task.EstimatedTranscode > TimeSpan.Zero
+                ? $"预计用时 {MediaLength(task.EstimatedTranscode)}" : "正在测速";
+            video = $"{task.VideoTranscodeCount} 集视频需转码，共 {MediaLength(task.TranscodeDuration)}（{estimate}）";
+        }
+        var detail = $"{duration}　{video}　已用 {FormatTimeSpan(task.Elapsed)}";
+        if (task.EstimatedRemaining > TimeSpan.Zero) detail += $"　预计剩余 {FormatTimeSpan(task.EstimatedRemaining)}";
+        detail += $"　时限 {FormatTimeSpan(task.TimeLimit)}";
+        var mayTimeout = task.EstimatedRemaining > task.TimeLimit - task.Elapsed || task.EstimatedTranscode > task.TimeLimit;
+        if (mayTimeout) detail = "预计超时　" + detail;
+        var percent = Math.Clamp(task.Percent, 0, 100);
+        return new TaskDisplay($"{task.Index}. {task.Name}", task.CurrentTask, percent, PercentText(percent), detail, mayTimeout);
+    }
+
+    private static string PercentText(double value) => value is > 0 and < 1 ? "<1%" : $"{Math.Floor(value)}%";
+
+    private static string MediaLength(TimeSpan value) => value.TotalSeconds < 60
+        ? $"{Math.Ceiling(value.TotalSeconds)} 秒" : $"{value.TotalMinutes:0.#} 分钟";
 
     private void AppendLog(string message, bool error = false)
     {

@@ -1,5 +1,11 @@
 namespace ClipJoin.Services;
 
+/// <summary>Snapshot of one running task. Zero duration/estimate means unavailable.</summary>
+public sealed record ActiveMerge(
+    int Index, string Name, string CurrentTask, double Percent,
+    TimeSpan Duration, TimeSpan TranscodeDuration, TimeSpan Elapsed,
+    TimeSpan EstimatedTranscode, TimeSpan EstimatedRemaining, TimeSpan TimeLimit, int VideoTranscodeCount = 0);
+
 /// <summary>
 /// Progress information reported during the merge operation.
 /// </summary>
@@ -13,6 +19,14 @@ public class MergeProgress
     public double TotalPercent { get; init; }
     public TimeSpan Elapsed { get; init; }
     public TimeSpan EstimatedRemaining { get; init; }
+    public bool IsPreflight { get; init; }
+    public bool IsComplete { get; init; }
+    public int PreflightProcessed { get; init; }
+    public int TotalFiles { get; init; }
+    public TimeSpan BatchDuration { get; init; }
+    public TimeSpan BatchTimeLimit { get; init; }
+    public TimeSpan BatchElapsed { get; init; }
+    public IReadOnlyList<ActiveMerge> ActiveGroups { get; init; } = [];
     public string? LogMessage { get; init; }
     /// <summary>True when the current group just failed (so UI can highlight it).</summary>
     public bool IsGroupError { get; init; }
@@ -21,7 +35,11 @@ public class MergeProgress
 /// <summary>
 /// A single group-level failure recorded during the merge.
 /// </summary>
-public record FailedGroup(string GroupName, string ErrorMessage);
+public record FailedGroup(string GroupName, string ErrorMessage)
+{
+    public bool TimedOut { get; init; }
+    public bool NotStarted { get; init; }
+}
 
 /// <summary>
 /// Summary returned by <see cref="VideoMergeService.MergeAsync"/> after the whole batch completes.
@@ -40,6 +58,8 @@ public class MergeSummary
         (SavedCoverBytes >= 1048576 ? $"{SavedCoverBytes / 1048576.0:F1} MB" : $"{SavedCoverBytes / 1024.0:F1} KB");
 
     public bool HasFailures => Failed.Count > 0;
+    public int TimedOutCount => Failed.Count(f => f.TimedOut);
+    public int NotStartedCount => Failed.Count(f => f.NotStarted);
     public bool IsFullSuccess => SucceededCount > 0 && !HasFailures && SkippedCount == 0 && Warnings.Count == 0;
     public int TotalHandled => SucceededCount + SkippedCount + Failed.Count;
 }

@@ -14,10 +14,13 @@ internal readonly record struct VideoFormat(string? Codec, int Width, int Height
 /// <summary>Keep matching video packets and adapt only the episodes that differ.</summary>
 internal sealed record VideoPlan(VideoFormat Target, int TranscodeCount)
 {
+    public bool NeedsEncoding(MediaInfo info) =>
+        TranscodeCount > 0 && (info.HasDiscardedVideo || VideoFormat.From(info) != Target);
+
     public static VideoPlan Create(IReadOnlyList<MediaInfo> infos)
     {
         var formats = infos.GroupBy(VideoFormat.From).ToList();
-        if (formats.Count == 1)
+        if (formats.Count == 1 && (infos.Count == 1 || !infos.Any(i => i.HasDiscardedVideo)))
             return new VideoPlan(formats[0].Key, 0);
 
         // MaxBy keeps the first format in playback order when counts are tied.
@@ -26,6 +29,6 @@ internal sealed record VideoPlan(VideoFormat Target, int TranscodeCount)
             throw new InvalidOperationException("视频参数不一致，无法自动统一。需要至少一集为偶数宽高的 " +
                 "H.264 或 HEVC 视频（yuv420p 或 yuv420p10le）。");
 
-        return new VideoPlan(best.Key, infos.Count - best.Count());
+        return new VideoPlan(best.Key, infos.Count - best.Count(i => !i.HasDiscardedVideo));
     }
 }

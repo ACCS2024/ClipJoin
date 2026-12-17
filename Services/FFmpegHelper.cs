@@ -203,11 +203,14 @@ public static class FFmpegHelper
     /// </summary>
     public static async Task<MediaInfo?> ProbeMediaAsync(
         string filePath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool inspectStart = false)
     {
         var ffprobe = FindFFprobe() ?? throw new InvalidOperationException("未找到 FFprobe。");
-        var args = "-v error -show_entries "
-                   + "format=duration,format_name:stream=codec_type,codec_name,width,height,pix_fmt,profile,sample_rate,channels,duration"
+        var prefix = inspectStart ? "-read_intervals %+#8 -show_entries packet=stream_index,flags:" : "-show_entries ";
+        var args = "-v error -show_data_hash sha256 " + prefix
+                   + "format=duration,format_name:stream=index,codec_type,codec_name,width,height,pix_fmt,profile,sample_rate,channels,duration"
+                   + ",time_base,extradata_hash,nb_frames"
                    + ":stream_disposition=attached_pic "
                    + $"-of json \"{filePath}\"";
 
@@ -234,6 +237,8 @@ public static class FFmpegHelper
 
         string? videoCodec = null, pixelFormat = null;
         int width = 0, height = 0;
+        long? frames = null;
+        int videoIndex = -1;
         double? videoDuration = null;
         AudioStreamInfo? audio = null;
         double? audioDuration = null;
@@ -250,10 +255,12 @@ public static class FFmpegHelper
                 if (type == "video" && videoCodec == null && !IsAttachedPicture(s))
                 {
                     videoCodec = ReadString(s, "codec_name");
+                    videoIndex = (int)(ReadDouble(s, "index") ?? -1);
                     videoDuration = duration;
                     width = (int)(ReadDouble(s, "width") ?? 0);
                     height = (int)(ReadDouble(s, "height") ?? 0);
                     pixelFormat = ReadString(s, "pix_fmt");
+                    if (long.TryParse(ReadString(s, "nb_frames"), out var n) && n > 0) frames = n;
                 }
                 else if (type == "audio" && audio == null)
                 {
@@ -275,6 +282,21 @@ public static class FFmpegHelper
             formatName = ReadString(format, "format_name");
         }
 
+        // MP4 edit lists can hide frames before a non-keyframe cut. Copying those packets
+        // into a later episode would make them visible. Ignore normal AAC priming packets.
+        string? firstPacket = null;
+        bool discarded = false;
+        if (root.TryGetProperty("packets", out var packets))
+        {
+            foreach (var packet in packets.EnumerateArray())
+            {
+                if (ReadDouble(packet, "stream_index") != videoIndex) continue;
+                var flags = ReadString(packet, "flags");
+                firstPacket ??= flags;
+                if (flags?.Contains('D') == true) discarded = true;
+            }
+        }
+
         return new MediaInfo(
             VideoCodec: string.IsNullOrEmpty(videoCodec) ? null : videoCodec,
             VideoDuration: videoDuration,
@@ -282,8 +304,30 @@ public static class FFmpegHelper
             AudioDuration: audioDuration,
             Duration: formatDuration > 0 ? formatDuration : maxStreamDuration)
         {
-            Width = width, Height = height, PixelFormat = pixelFormat, FormatName = formatName
+            Width = width, Height = height, PixelFormat = pixelFormat, FormatName = formatName,
+            VideoFrames = frames, HasDiscardedVideo = discarded,
+            CopyConfiguration = firstPacket?.Contains('K') == true && !discarded ? ReadCopyConfiguration(streams) : null
         };
+    }
+
+    // Concat demuxer matches streams by index and assumes one time base and codec configuration.
+    // An unavailable hash or any additional track simply chooses the existing segment path.
+    private static string? ReadCopyConfiguration(JsonElement streams)
+    {
+        if (streams.ValueKind != JsonValueKind.Array || streams.GetArrayLength() is < 1 or > 2)
+            return null;
+
+        var key = new StringBuilder();
+        for (int i = 0; i < streams.GetArrayLength(); i++)
+        {
+            var stream = streams[i];
+            if (ReadString(stream, "codec_type") != (i == 0 ? "video" : "audio") || IsAttachedPicture(stream) ||
+                ReadString(stream, "time_base") is not { Length: > 0 } timeBase ||
+                ReadString(stream, "extradata_hash") is not { Length: > 0 } hash)
+                return null;
+            key.Append(timeBase).Append('|').Append(hash).Append('|');
+        }
+        return key.ToString();
     }
 
     private static bool IsAttachedPicture(JsonElement stream) =>
@@ -322,19 +366,23 @@ public static class FFmpegHelper
     // Decode across encoder changes for adapted groups. Keep the TS time base to avoid
     // rounding adjacent timestamps to the same frame at a segment boundary.
     internal static Task<AudioVerifyResult> VerifyMediaAsync(
-        string ffmpegPath, string filePath, bool decodeVideo, CancellationToken cancellationToken)
+        string ffmpegPath, string filePath, bool decodeVideo, CancellationToken cancellationToken,
+        Action<double>? onSeconds = null)
     {
         var video = decodeVideo ? "-enc_time_base:v 1:90000" : "-c:v copy";
-        return VerifyTracksAsync(ffmpegPath, filePath, $"-map 0:V:0 {video} -map 0:a:0?", cancellationToken);
+        return VerifyTracksAsync(ffmpegPath, filePath, $"-map 0:V:0 {video} -map 0:a:0?", cancellationToken, onSeconds);
     }
 
     private static async Task<AudioVerifyResult> VerifyTracksAsync(
-        string ffmpegPath, string filePath, string mapping, CancellationToken cancellationToken)
+        string ffmpegPath, string filePath, string mapping, CancellationToken cancellationToken, Action<double>? onSeconds = null)
     {
-        var args = $"-hide_banner -nostdin -v error -xerror -i \"{filePath}\" -sn -dn {mapping} -f null -";
+        var threads = Math.Clamp(Environment.ProcessorCount / 2, 1, 12);
+        var args = $"-hide_banner -nostdin -v error -nostats -progress pipe:1 -xerror -threads:v {threads} " +
+                   $"-i \"{filePath}\" -sn -dn {mapping} -f null -";
         var count = 0;
         string? first = null;
-        var exitCode = await MediaProcess.RunAsync(ffmpegPath, args, cancellationToken, stderr: line =>
+        var exitCode = await MediaProcess.RunAsync(ffmpegPath, args, cancellationToken,
+            stdout: line => MediaProcess.ReadProgress(line, onSeconds), stderr: line =>
         {
             if (string.IsNullOrWhiteSpace(line)) return;
             count++;
@@ -381,6 +429,9 @@ public record MediaInfo(
     public int Height { get; init; }
     public string? PixelFormat { get; init; }
     public string? FormatName { get; init; }
+    internal long? VideoFrames { get; init; }
+    internal bool HasDiscardedVideo { get; init; }
+    internal string? CopyConfiguration { get; init; }
 }
 
 /// <summary>Outcome of checking the selected tracks with FFmpeg.</summary>

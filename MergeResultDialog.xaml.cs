@@ -15,12 +15,19 @@ public partial class MergeResultDialog : Window
 
         SuccessCount.Text = summary.SucceededCount.ToString();
         SkipCount.Text = summary.SkippedCount.ToString();
-        FailCount.Text = summary.Failed.Count.ToString();
-        if (summary.HasFailures)
+        var failuresOnly = summary.Failed.Count - summary.TimedOutCount - summary.NotStartedCount;
+        FailCount.Text = failuresOnly.ToString();
+        if (failuresOnly > 0)
             FailCount.Foreground = Brushes.Firebrick;
+        TimeoutCount.Text = summary.TimedOutCount.ToString();
+        NotStartedCount.Text = summary.NotStartedCount.ToString();
+        if (summary.TimedOutCount > 0) TimeoutSection.Visibility = Visibility.Visible;
+        if (summary.NotStartedCount > 0) NotStartedSection.Visibility = Visibility.Visible;
 
         TitleText.Text = summary switch
         {
+            { NotStartedCount: > 0 } => "整批超时，部分任务未开始",
+            { TimedOutCount: > 0 } => "合并结束，有任务超时",
             { TotalHandled: 0 } => "没有需要处理的任务",
             { HasFailures: false, SucceededCount: 0 } => "所有任务均已跳过",
             { HasFailures: false, SkippedCount: > 0 } => "合并完成，部分任务已跳过",
@@ -43,7 +50,11 @@ public partial class MergeResultDialog : Window
             MinHeight = Math.Min(360, MaxHeight);
             IconText.Text = "⚠";
             IconBorder.Background = Brushes.PapayaWhip;
-            var failures = summary.Failed.Select(f => $"【失败】{f.GroupName}\n{f.ErrorMessage}");
+            var failures = summary.Failed.Select(f =>
+            {
+                var state = f.NotStarted ? "未开始" : f.TimedOut ? "超时" : "失败";
+                return $"【{state}】{f.GroupName}\n{f.ErrorMessage}";
+            });
             var warnings = summary.Warnings.Select(message => $"【提醒】{message}");
             DetailsText.Text = string.Join("\n\n", failures.Concat(warnings));
             DetailsSection.Visibility = Visibility.Visible;
