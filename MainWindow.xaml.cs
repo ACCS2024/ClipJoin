@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
@@ -23,7 +24,9 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        VersionText.Text = $"ClipJoin v{typeof(MainWindow).Assembly.GetName().Version?.ToString(3)}";
+        var assembly = typeof(MainWindow).Assembly;
+        var version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        VersionText.Text = "ClipJoin v" + (version?.Split('+')[0].TrimStart('v') ?? assembly.GetName().Version?.ToString(3));
         RefreshStatus();
     }
 
@@ -255,7 +258,7 @@ public partial class MainWindow : Window
             try
             {
                 summary = await Task.Run(() => _mergeService.MergeAsync(plan, progress, resolution.Value, token,
-                    settings.CompressCovers, settings.MaxConcurrentGroups), token);
+                    settings.CompressCovers, settings.MaxConcurrentGroups, settings.KeepSourceSizes), token);
             }
             finally
             {
@@ -293,14 +296,15 @@ public partial class MainWindow : Window
     private void UpdateProgress(MergeProgress p)
     {
         var preflight = p.IsPreflight && p.TotalFiles > 0;
-        var running = !p.IsComplete && !preflight && p.BatchTimeLimit > TimeSpan.Zero;
-        var percent = preflight && p.TotalFiles > 0 ? 100.0 * p.PreflightProcessed / p.TotalFiles : p.TotalPercent;
+        var running = !p.IsComplete && !p.IsPreflight && (p.ActiveGroups.Count > 0 || p.BatchTimeLimit > TimeSpan.Zero);
+        var percent = preflight ? 100.0 * p.PreflightProcessed / p.TotalFiles : p.TotalPercent;
         TotalBarRow.Visibility = preflight || running ? Visibility.Visible : Visibility.Collapsed;
         TotalLabel.Text = preflight ? "预检进度" : "总进度";
         TotalProgressBar.Value = Math.Clamp(percent, 0, 100);
         TotalPercentText.Text = PercentText(TotalProgressBar.Value);
 
         StatusText.Text = p.StatusMessage;
+        StatusText.ToolTip = running ? LimitTip("整批", p.BatchTimeLimit) : null;
         TimeText.Text = p.IsComplete ? $"总耗时 {FormatTimeSpan(p.Elapsed)}" : "";
         TimeText.ClearValue(TextBlock.ForegroundProperty);
         if (preflight)
@@ -310,14 +314,16 @@ public partial class MainWindow : Window
         }
         else if (running)
         {
-            var duration = p.BatchDuration > TimeSpan.Zero ? $"整批共 {MediaLength(p.BatchDuration)}" : "整批时长未知";
-            StatusText.Text = $"{duration}　时限 {FormatTimeSpan(p.BatchTimeLimit)}";
+            var duration = p.BatchDuration;
+            StatusText.Text = duration <= TimeSpan.Zero ? "整批素材时长未知" :
+                duration.TotalHours < 1 ? $"整批素材 {MediaLength(duration)}" :
+                $"整批素材 {(int)duration.TotalHours} 小时" + (duration.Minutes > 0 ? $" {duration.Minutes} 分钟" : "");
             var remaining = p.EstimatedRemaining > TimeSpan.Zero
-                ? $"预计剩余 {FormatTimeSpan(p.EstimatedRemaining)}" : "正在估算剩余时间";
+                ? $"预计剩余 {FormatTimeSpan(p.EstimatedRemaining)}" : "测速中…";
             TimeText.Text = $"已用 {FormatTimeSpan(p.BatchElapsed)}　{remaining}";
-            if (p.EstimatedRemaining > p.BatchTimeLimit - p.BatchElapsed)
+            if (NearTimeout(p.BatchTimeLimit, p.BatchElapsed, p.EstimatedRemaining))
             {
-                TimeText.Text += "　预计超时";
+                TimeText.Text += "　整批临近超时";
                 TimeText.Foreground = Brushes.Firebrick;
             }
         }
@@ -340,26 +346,42 @@ public partial class MainWindow : Window
         if (!string.IsNullOrEmpty(p.LogMessage)) AppendLog(p.LogMessage, p.IsGroupError);
     }
 
+    private static string? LimitTip(string scope, TimeSpan limit) => limit <= TimeSpan.Zero ? null :
+        $"{scope}超时保护上限 {FormatTimeSpan(limit)}（时、分、秒）\n达到上限会自动停止。预计用时按处理速度另算。";
+
+    // An unstable early estimate alone should never trigger a timeout warning.
+    private static bool NearTimeout(TimeSpan limit, TimeSpan elapsed, TimeSpan remaining, TimeSpan transcode = default) =>
+        limit > TimeSpan.Zero && elapsed >= limit * 0.9 && elapsed < limit &&
+        (remaining > limit - elapsed || transcode > limit);
+
     private sealed record TaskDisplay(string Name, string Stage, double Percent, string PercentText,
-        string Details, bool MayTimeout);
+        string Plan, string Details, string? LimitTip, bool MayTimeout);
 
     private static TaskDisplay DescribeTask(ActiveMerge task)
     {
         var duration = task.Duration > TimeSpan.Zero ? $"本片共 {MediaLength(task.Duration)}" : "本片时长未知";
-        var video = task.VideoTranscodeCount == 0 ? "视频直接复制" : $"{task.VideoTranscodeCount} 集视频需转码，时长未知";
-        if (task.TranscodeDuration > TimeSpan.Zero)
+        var plan = task.KeepsSourceSizes ? "保留原分辨率" : "视频直接复制";
+        if (task.VideoTranscodeCount > 0)
         {
-            var estimate = task.EstimatedTranscode > TimeSpan.Zero
-                ? $"预计用时 {MediaLength(task.EstimatedTranscode)}" : "正在测速";
-            video = $"{task.VideoTranscodeCount} 集视频需转码，共 {MediaLength(task.TranscodeDuration)}（{estimate}）";
+            plan = (task.KeepsSourceSizes ? "保留原分辨率，" : "") + $"{task.VideoTranscodeCount} 集视频需转码";
+            if (task.TranscodeDuration > TimeSpan.Zero)
+            {
+                plan += $"（{MediaLength(task.TranscodeDuration)}）";
+                plan += task.EstimatedTranscode > TimeSpan.Zero
+                    ? $"预计用时 {MediaLength(task.EstimatedTranscode)}" : "测速中…";
+            }
+            else plan += "，转码时长未知";
         }
-        var detail = $"{duration}　{video}　已用 {FormatTimeSpan(task.Elapsed)}";
+        else if (task.AudioAdjustedCount > 0)
+            plan += $"，仅调整 {task.AudioAdjustedCount} 集音频";
+
+        var detail = $"　{duration}　已用 {FormatTimeSpan(task.Elapsed)}";
         if (task.EstimatedRemaining > TimeSpan.Zero) detail += $"　预计剩余 {FormatTimeSpan(task.EstimatedRemaining)}";
-        detail += $"　时限 {FormatTimeSpan(task.TimeLimit)}";
-        var mayTimeout = task.EstimatedRemaining > task.TimeLimit - task.Elapsed || task.EstimatedTranscode > task.TimeLimit;
-        if (mayTimeout) detail = "预计超时　" + detail;
+        var mayTimeout = NearTimeout(task.TimeLimit, task.Elapsed, task.EstimatedRemaining, task.EstimatedTranscode);
+        if (mayTimeout) plan = "本片临近超时　" + plan;
         var percent = Math.Clamp(task.Percent, 0, 100);
-        return new TaskDisplay($"{task.Index}. {task.Name}", task.CurrentTask, percent, PercentText(percent), detail, mayTimeout);
+        return new TaskDisplay($"{task.Index}. {task.Name}", task.CurrentTask, percent, PercentText(percent),
+            plan, detail, LimitTip("本片", task.TimeLimit), mayTimeout);
     }
 
     private static string PercentText(double value) => value is > 0 and < 1 ? "<1%" : $"{Math.Floor(value)}%";

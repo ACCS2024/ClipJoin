@@ -32,6 +32,7 @@ public class WindowsUiTests
                 settings.ShowAiSettings();
                 Assert.True(Control<TabItem>(settings, "AiTab").IsSelected);
                 Assert.Equal(AppSettings.Load().CompressCovers, Control<CheckBox>(settings, "CompressCoversBox").IsChecked);
+                Assert.Equal(AppSettings.Load().KeepSourceSizes, Control<CheckBox>(settings, "KeepSourceSizesBox").IsChecked);
                 Assert.Equal(AppSettings.Load().MaxConcurrentGroups, Control<ComboBox>(settings, "ConcurrentGroupsBox").SelectedIndex);
                 settings.Close();
 
@@ -97,21 +98,51 @@ public class WindowsUiTests
             TimeSpan.FromMinutes(90), TimeSpan.FromSeconds(67), default, default, TimeSpan.FromHours(3), 78);
         var second = first with { Index = 2, Name = "B", EstimatedTranscode = TimeSpan.FromMinutes(195) };
         var tasks = Control<ItemsControl>(main, "ActiveTasks");
+        var status = Control<TextBlock>(main, "StatusText");
+        var time = Control<TextBlock>(main, "TimeText");
+        // Read the fields used by the template separately from its hover-only protection limit.
+        static string Field(object row, string name) => Assert.IsType<string>(row.GetType().GetProperty(name)!.GetValue(row));
         update(new MergeProgress
         {
-            ActiveGroups = [first, second], BatchDuration = TimeSpan.FromHours(15),
-            BatchTimeLimit = TimeSpan.FromHours(18), BatchElapsed = first.Elapsed
+            ActiveGroups = [first, second], BatchDuration = new TimeSpan(370, 15, 8),
+            BatchTimeLimit = new TimeSpan(444, 18, 10), BatchElapsed = first.Elapsed
         });
-        Assert.Contains("18:00:00", Control<TextBlock>(main, "StatusText").Text);
-        Assert.Contains("正在估算", Control<TextBlock>(main, "TimeText").Text);
+        Assert.Equal("整批素材 370 小时 15 分钟", status.Text);
+        Assert.Contains("已用 00:01:07", time.Text);
+        Assert.Contains("测速中", time.Text);
+        Assert.DoesNotContain("444:18:10", status.Text + time.Text);
+        Assert.Contains("整批超时保护上限 444:18:10", Assert.IsType<string>(status.ToolTip));
         Assert.Equal(2, tasks.Items.Count);
-        Assert.Contains("正在测速", tasks.Items[0].ToString());
-        Assert.Contains("预计超时", tasks.Items[1].ToString());
-        update(new MergeProgress { ActiveGroups = [second], BatchTimeLimit = TimeSpan.FromHours(18) });
+        Assert.Contains("78 集视频需转码", Field(tasks.Items[0], "Plan"));
+        Assert.Contains("测速中", Field(tasks.Items[0], "Plan"));
+        Assert.Contains("本片共 150 分钟", Field(tasks.Items[0], "Details"));
+        Assert.DoesNotContain("03:00:00", Field(tasks.Items[0], "Plan") + Field(tasks.Items[0], "Details"));
+        Assert.Contains("本片超时保护上限 03:00:00", Field(tasks.Items[0], "LimitTip"));
+        Assert.Contains("预计用时 195 分钟", Field(tasks.Items[1], "Plan"));
+        Assert.DoesNotContain("超时", Field(tasks.Items[1], "Plan"));
+
+        var copy = first with { TranscodeDuration = default, VideoTranscodeCount = 0 };
+        update(new MergeProgress
+        {
+            ActiveGroups = [copy, copy with { Index = 2, AudioAdjustedCount = 80, KeepsSourceSizes = true }],
+            BatchTimeLimit = TimeSpan.FromHours(18), EstimatedRemaining = TimeSpan.FromMinutes(50)
+        });
+        Assert.Equal("视频直接复制", Field(tasks.Items[0], "Plan"));
+        Assert.Contains("保留原分辨率，仅调整 80 集音频", Field(tasks.Items[1], "Plan"));
+        Assert.Contains("预计剩余 00:50:00", time.Text);
+
+        update(new MergeProgress
+        {
+            ActiveGroups = [second with { Elapsed = TimeSpan.FromMinutes(166) }],
+            BatchTimeLimit = TimeSpan.FromHours(18), BatchElapsed = TimeSpan.FromHours(17),
+            EstimatedRemaining = TimeSpan.FromHours(2)
+        });
         Assert.Single(tasks.Items);
-        Assert.Contains("预计超时", tasks.Items[0].ToString());
+        Assert.Contains("本片临近超时", Field(tasks.Items[0], "Plan"));
+        Assert.Contains("整批临近超时", time.Text);
         update(new MergeProgress { IsComplete = true });
         Assert.Empty(tasks.Items);
+        Assert.Null(status.ToolTip);
     }
 
     private static T Control<T>(Window window, string name) => Assert.IsType<T>(window.FindName(name));

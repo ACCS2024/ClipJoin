@@ -48,6 +48,47 @@ public class VideoPlanTests
     }
 
     [Fact]
+    public void SourceSizesRequireCompatibleIndependentlyDecodableVideo()
+    {
+        var first = Video with { VideoFrames = 25, StartsWithKeyframe = true };
+        var larger = first with { Width = 162 };
+        var plan = VideoPlan.Create([first, larger, larger], keepSourceSizes: true);
+        Assert.True(plan.KeepsSourceSizes);
+        Assert.Equal(VideoFormat.From(first), plan.Target);
+        Assert.False(plan.NeedsEncoding(larger));
+        Assert.Equal(0, plan.TranscodeCount);
+        Assert.Equal(1, VideoPlan.Create([first, larger, larger], keepSourceSizes: false).TranscodeCount);
+
+        MediaInfo[] incompatible =
+        [
+            larger with { VideoCodec = "hevc" }, larger with { PixelFormat = "yuv420p10le" },
+            larger with { Width = 88 }, larger with { Width = 161 }, larger with { StartsWithKeyframe = false },
+            larger with { HasDiscardedVideo = true }, larger with { VideoFrames = null }, larger with { Duration = 0 }
+        ];
+        foreach (var other in incompatible)
+        {
+            var safe = VideoPlan.Create([first, other], keepSourceSizes: true);
+            Assert.False(safe.KeepsSourceSizes);
+            Assert.True(safe.NeedsEncoding(other));
+            Assert.Equal(1, safe.TranscodeCount);
+        }
+    }
+
+    [Fact]
+    public void FastModeSelectsOneCodecByCopyableDurationAcrossSizes()
+    {
+        var shortClip = Video with { StartsWithKeyframe = true, VideoFrames = 25, VideoCodec = "hevc" };
+        var longClip = shortClip with { VideoCodec = "h264", Duration = 10, Width = 162 };
+        MediaInfo[] clips = [shortClip, shortClip, shortClip, longClip, longClip with { Width = 178 }];
+        var plan = VideoPlan.Create(clips, keepSourceSizes: true);
+        Assert.Equal("h264", plan.Target.Codec);
+        Assert.True(plan.KeepsSourceSizes);
+        Assert.Equal(3, plan.TranscodeCount);
+        Assert.Equal(3, clips.Where(plan.NeedsEncoding).Sum(i => i.Duration));
+        Assert.Equal(20, PreparedMedia.Create(clips, [], keepSourceSizes: false).TranscodeDuration);
+    }
+
+    [Fact]
     public void TiesUseTheFirstEncodableFormatInPlaybackOrder()
     {
         var first = Video with { PixelFormat = "yuv420p10le" };
@@ -109,6 +150,92 @@ public class MediaTests : IDisposable
         Assert.Equal(75L, (await FFmpegHelper.ProbeMediaAsync(Output))?.VideoFrames);
         Assert.True((await FFmpegHelper.VerifyAudioDecodeAsync(_ffmpeg, Output)).Ok);
         await AssertUniformFramesAsync();
+    }
+
+    [Theory]
+    [InlineData(H264)]
+    [InlineData(Hevc)]
+    public async Task KeepsSizeChangesAndAdjustsOnlyAudio(string codec)
+    {
+        var regular = await CreateVideoAsync("第一集.mp4", "-c:a aac -ar 44100 -ac 2", encoder: codec);
+        var wide = await CreateVideoAsync("另一集.mp4", size: "162x120", encoder: codec);
+        var group = new MergeGroup { VideoFiles = [wide, regular, regular, wide] };
+        var media = await MediaMerger.PrepareAsync(group, default, keepSourceSizes: true);
+        Assert.True(media.Video.KeepsSourceSizes);
+        Assert.False(media.CanJoinDirectly(group.VideoFiles));
+        Assert.Equal(0, media.TranscodeDuration);
+        Assert.Equal(2, media.Audio.AdjustedCount);
+        var log = new List<string>();
+        await MediaMerger.MergeAsync(_ffmpeg, group, Output, true, (_, _, _) => { }, log.Add, default, media);
+
+        Assert.Equal(4, log.Count(line => line.Contains("视频复制")));
+        Assert.DoesNotContain(log, line => line.Contains("-c:v libx26") || line.Contains("快速合并："));
+        Assert.Contains(log, line => line.Contains("分辨率切换校验通过"));
+        Assert.True((await FFmpegHelper.VerifyAudioDecodeAsync(_ffmpeg, Output)).Ok);
+        await AssertFramesAsync(162, 160, 160, 162);
+
+        // The same three runs and the same frame total can hide a missed change.
+        var a = VideoFormat.From(media.Infos[0]);
+        var b = VideoFormat.From(media.Infos[1]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            KeyframeVerifier.VerifyAsync(Output, [a, a, b, a], _ => { }, default));
+    }
+
+    [Fact]
+    public async Task MixedCodecsAreNeverCopiedIntoTheSameVideoTrack()
+    {
+        var first = await CreateVideoAsync("第一集.mp4", encoder: Hevc);
+        var wide = await CreateVideoAsync("第二集.mp4", size: "176x120");
+        var wider = await CreateVideoAsync("第三集.mp4", size: "192x120");
+        var group = new MergeGroup { VideoFiles = [first, wide, wider, first, wide] };
+        var media = await MediaMerger.PrepareAsync(group, default, keepSourceSizes: true);
+        Assert.True(media.Video.KeepsSourceSizes);
+        Assert.Equal("h264", media.Video.Target.Codec);
+        Assert.Equal(2, media.TranscodeCount);
+        Assert.Equal(2, media.TranscodeDuration);
+        var log = new List<string>();
+        await MediaMerger.MergeAsync(_ffmpeg, group, Output, true, (_, _, _) => { }, log.Add, default, media);
+        Assert.Equal(2, log.Count(line => line.Contains("-c:v libx264")));
+        Assert.Equal(3, log.Count(line => line.Contains("视频复制")));
+        Assert.Contains(log, line => line.Contains("逐帧校验耗时"));
+        Assert.Contains(log, line => line.Contains("分辨率切换校验通过"));
+        await AssertFramesAsync(160, 176, 192, 160, 176);
+    }
+
+    [Fact]
+    public async Task WrongSizeSequenceRetriesWithFreshSegmentsAndPreservesDestinationUntilVerified()
+    {
+        var regular = await CreateVideoAsync("regular.mp4");
+        var narrow = await CreateVideoAsync("narrow.mp4", size: "158x120");
+        var group = new MergeGroup { VideoFiles = [regular, narrow, regular] };
+        var media = await MediaMerger.PrepareAsync(group, default, keepSourceSizes: true);
+        var wrong = Path.Combine(_work.FullName, "wrong.mp4");
+        await GenerateAsync($"-f lavfi -i color=s=160x120:r=25 -t 3 -c:v {H264} -g 25 -threads 1 \"{wrong}\"");
+        await File.WriteAllTextAsync(Output, "original");
+        var log = new List<string>();
+        PreparedMedia? retry = null;
+        var swapped = false;
+        await MediaMerger.MergeAsync(_ffmpeg, group, Output, true, (phase, _, _) =>
+        {
+            if (swapped || !phase.StartsWith("正在校验音视频")) return;
+            swapped = true;
+            File.Copy(wrong, Assert.Single(_work.GetFiles("*.part")).FullName, overwrite: true);
+        }, log.Add, default, media, onReplanned: plan =>
+        {
+            Assert.Null(retry);
+            Assert.Equal("original", File.ReadAllText(Output));
+            Assert.Empty(_work.GetFiles("*.part"));
+            retry = plan;
+        });
+
+        Assert.True(swapped);
+        Assert.NotNull(retry);
+        Assert.False(retry.Video.KeepsSourceSizes);
+        Assert.Equal(1, retry.TranscodeCount);
+        Assert.Contains(log, line => line.Contains("关键帧校验失败"));
+        Assert.Single(log, line => line.Contains("-c:v libx264"));
+        await AssertUniformFramesAsync();
+        Assert.Empty(_work.GetFiles("*.part"));
     }
 
     [Fact]
@@ -331,19 +458,24 @@ public class MediaTests : IDisposable
         Assert.True(started);
     }
 
-    private async Task AssertUniformFramesAsync()
+    private Task AssertUniformFramesAsync() => AssertFramesAsync(160, 160, 160);
+
+    private async Task AssertFramesAsync(params int[] widths)
     {
         // The MP4 stream header alone cannot detect resolution changes at episode boundaries.
         var args = $"-v error -select_streams V:0 -show_entries frame=width,height,pix_fmt -of json \"{Output}\"";
         var lines = new List<string>();
-        var code = await MediaProcess.RunAsync(FFmpegHelper.FindFFprobe()!, args, CancellationToken.None, stdout: lines.Add);
+        var errors = new List<string>();
+        var code = await MediaProcess.RunAsync(FFmpegHelper.FindFFprobe()!, args, CancellationToken.None,
+            stdout: lines.Add, stderr: errors.Add);
         Assert.Equal(0, code);
+        Assert.Empty(errors);
         using var json = JsonDocument.Parse(string.Join("\n", lines));
         var frames = json.RootElement.GetProperty("frames");
-        Assert.Equal(75, frames.GetArrayLength());
-        Assert.All(frames.EnumerateArray(), frame =>
+        Assert.Equal(widths.Length * 25, frames.GetArrayLength());
+        Assert.All(frames.EnumerateArray(), (frame, index) =>
         {
-            Assert.Equal(160, frame.GetProperty("width").GetInt32());
+            Assert.Equal(widths[index / 25], frame.GetProperty("width").GetInt32());
             Assert.Equal(120, frame.GetProperty("height").GetInt32());
             Assert.Equal("yuv420p", frame.GetProperty("pix_fmt").GetString());
         });

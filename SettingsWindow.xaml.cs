@@ -39,6 +39,7 @@ namespace ClipJoin
             ModelTextBox.Text = _settings.Model;
             ModelHint.Text = $"留空时使用 {AppSettings.DefaultModel}。";
             CompressCoversBox.IsChecked = _settings.CompressCovers;
+            KeepSourceSizesBox.IsChecked = _settings.KeepSourceSizes;
             ConcurrentGroupsBox.SelectedIndex = _settings.MaxConcurrentGroups;
             CoverHint.Text = $"仅处理输出副本。长边最多 {CoverExporter.LongSide} 像素，短边最多 {CoverExporter.ShortSide} 像素，等比缩小，不放大。" +
                 "静态不透明图片可转为 JPEG，动图保留原文件。压缩失败或体积未减小时保留原图。";
@@ -62,6 +63,7 @@ namespace ClipJoin
             _settings.Model = string.IsNullOrWhiteSpace(ModelTextBox.Text)
                 ? AppSettings.DefaultModel : ModelTextBox.Text.Trim();
             _settings.CompressCovers = CompressCoversBox.IsChecked == true;
+            _settings.KeepSourceSizes = KeepSourceSizesBox.IsChecked == true;
             _settings.MaxConcurrentGroups = Math.Max(0, ConcurrentGroupsBox.SelectedIndex);
             _settings.DefaultConflictResolution = ConflictSkipRadio.IsChecked == true ? ConflictResolution.Skip
                 : ConflictOverwriteRadio.IsChecked == true ? ConflictResolution.Overwrite

@@ -2,6 +2,7 @@ namespace ClipJoin.Services;
 
 internal sealed record MergeJob(int Index, MergeGroup Group, string File, bool Overwrite, PreparedMedia Media)
 {
+    public TimeSpan? RetryStarted { get; init; }
     public TimeSpan Duration { get; } = TimeSpan.FromSeconds(Media.Duration);
     public TimeSpan Limit => MergeDeadline.ForDuration(Duration, Duration == TimeSpan.Zero ? 1 : 0);
     public double Weight => Media.Duration > 0 ? Media.Duration : Group.VideoFiles.Count * 60d;
@@ -14,7 +15,7 @@ internal sealed class BatchProgress(IProgress<MergeProgress> sink, int groups, T
 {
     private readonly long _started = clock.GetTimestamp();
     private readonly object _gate = new();
-    private readonly SortedDictionary<int, ActiveMerge> _active = [];
+    private readonly SortedDictionary<int, (ActiveMerge View, double Credit)> _active = [];
     private readonly Dictionary<(VideoFormat? Video, bool Audio), Sample> _samples = [];
     private IReadOnlyList<MergeJob> _jobs = [];
     private MergeDeadline? _batch;
@@ -55,24 +56,27 @@ internal sealed class BatchProgress(IProgress<MergeProgress> sink, int groups, T
     {
         lock (_gate)
         {
-            _active.TryGetValue(job.Index, out var old);
-            var previous = old?.Percent ?? 0;
-            // A fallback can restart a phase. Never reset the displayed progress or deadline.
-            var value = Math.Clamp(percent, previous, 99);
-            _progress += job.Weight * (value - previous);
-            if (old == null) _next++;
+            var started = _active.TryGetValue(job.Index, out var old);
+            // Show actual retry progress while crediting each portion only once to the batch.
+            var credit = Math.Clamp(percent, old.Credit, 99);
+            var value = job.RetryStarted.HasValue ? Math.Clamp(percent, 0, 99) : credit;
+            _progress += job.Weight * (credit - old.Credit);
+            if (!started) _next++;
             var remaining = TimeSpan.Zero;
-            if (percent >= previous && elapsed.TotalSeconds >= 10)
+            var attempt = elapsed - job.RetryStarted.GetValueOrDefault();
+            if (percent >= value && attempt.TotalSeconds >= 10)
             {
                 if (job.Media.TranscodeCount == 0 && value >= 5)
-                    remaining = TranscodeEstimate.Estimate(elapsed.TotalSeconds * (100 - value) / value);
+                    remaining = TranscodeEstimate.Estimate(attempt.TotalSeconds * (100 - value) / value);
                 else if (transcode > TimeSpan.Zero)
-                    remaining = TranscodeEstimate.Estimate(Predict(job, transcode) - elapsed.TotalSeconds);
+                    remaining = TranscodeEstimate.Estimate(Predict(job, transcode) - attempt.TotalSeconds);
             }
-            _active[job.Index] = new ActiveMerge(job.Index + 1, job.Group.Name, task, value,
+            if (job.RetryStarted.HasValue) task = "重试 · " + task;
+            var view = new ActiveMerge(job.Index + 1, job.Group.Name, task, value,
                 job.Duration, TimeSpan.FromSeconds(job.Media.TranscodeDuration), elapsed, transcode, remaining, job.Limit,
-                job.Media.TranscodeCount);
-            if (old != null && message == null && Throttled()) return;
+                job.Media.TranscodeCount, job.Media.Audio.AdjustedCount, job.Media.Video.KeepsSourceSizes);
+            _active[job.Index] = (view, credit);
+            if (started && message == null && Throttled()) return;
             Publish(task, message);
         }
     }
@@ -82,10 +86,11 @@ internal sealed class BatchProgress(IProgress<MergeProgress> sink, int groups, T
         lock (_gate)
         {
             _completed++;
-            if (_active.Remove(job.Index, out var task) && !error)
+            if (_active.Remove(job.Index, out var entry) && !error)
             {
-                _progress += job.Weight * (100 - task.Percent);
-                if (job.Duration > TimeSpan.Zero && elapsed > TimeSpan.Zero &&
+                var task = entry.View;
+                _progress += job.Weight * (100 - entry.Credit);
+                if (!job.RetryStarted.HasValue && job.Duration > TimeSpan.Zero && elapsed > TimeSpan.Zero &&
                     (job.Media.TranscodeCount == 0 || task.EstimatedTranscode > TimeSpan.Zero))
                 {
                     if (!_samples.TryGetValue(job.CostClass, out var sample))
@@ -112,7 +117,7 @@ internal sealed class BatchProgress(IProgress<MergeProgress> sink, int groups, T
 
     private void Publish(string task, string? message, bool error = false, bool complete = false)
     {
-        var active = _active.Values.ToArray();
+        var active = _active.Values.Select(entry => entry.View).ToArray();
         var focus = active.FirstOrDefault();
         var percent = _totalWeight > 0 ? Math.Clamp(_progress / _totalWeight, 0, 100) : 0;
         sink.Report(new MergeProgress

@@ -6,10 +6,21 @@ internal sealed record PreparedMedia(MediaInfo[] Infos, SourceStamp[] Sources, V
 {
     public int TranscodeCount => Video.TranscodeCount;
 
+    public static PreparedMedia Create(MediaInfo[] infos, SourceStamp[] sources, bool keepSourceSizes)
+    {
+        var video = VideoPlan.Create(infos, keepSourceSizes);
+        var audio = AudioPlan.Create(infos.Select(i => i.Audio).ToList());
+        var duration = infos.All(i => i.Duration > 0) ? infos.Sum(i => i.Duration) : 0;
+        var transcode = infos.Where(video.NeedsEncoding).ToList();
+        return new PreparedMedia(infos, sources, video, audio, duration,
+            transcode.All(i => i.Duration > 0) ? transcode.Sum(i => i.Duration) : 0);
+    }
+
     public bool CanJoinDirectly(IReadOnlyList<string> files)
     {
         var first = Infos[0];
-        return files.Count > 1 && Duration > 0 && TranscodeCount == 0 && Audio.AdjustedCount == 0 &&
+        return files.Count > 1 && Duration > 0 && TranscodeCount == 0 && !Video.KeepsSourceSizes &&
+               Audio.AdjustedCount == 0 &&
                first.VideoCodec is "h264" or "hevc" && first.PixelFormat != null &&
                first.Audio is null or { IsAacLc: true } && first.CopyConfiguration != null &&
                files.All(f => f.IndexOfAny(['\r', '\n']) < 0 &&

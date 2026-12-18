@@ -130,11 +130,11 @@
             <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="155">
                 <StackPanel>
                     <DockPanel>
-                        <TextBlock x:Name="TimeText" DockPanel.Dock="Right" Style="{StaticResource Hint}" Margin="10,0,0,0"/>
-                        <TextBlock x:Name="StatusText" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis"
-                                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                        <TextBlock x:Name="TimeText" DockPanel.Dock="Right" Style="{StaticResource Hint}" Margin="10,0,0,0"
+                                   ToolTip="{Binding ToolTip, ElementName=StatusText}"/>
+                        <TextBlock x:Name="StatusText" FontWeight="SemiBold" FontSize="14" TextTrimming="CharacterEllipsis"/>
                     </DockPanel>
-                    <DockPanel x:Name="TotalBarRow" Margin="0,4,0,0">
+                    <DockPanel x:Name="TotalBarRow" Margin="0,4,0,0" ToolTip="{Binding ToolTip, ElementName=StatusText}">
                         <TextBlock x:Name="TotalLabel" Style="{StaticResource Hint}" Margin="0,0,10,0"/>
                         <TextBlock x:Name="TotalPercentText" DockPanel.Dock="Right" Style="{StaticResource Hint}" Width="46" TextAlignment="Right"/>
                         <ProgressBar x:Name="TotalProgressBar" Height="9" Maximum="100" Foreground="#228257" Background="#EEF1F5"
@@ -143,7 +143,8 @@
                     <ItemsControl x:Name="ActiveTasks" AutomationProperties.Name="正在处理的任务">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
-                                <Border BorderThickness="0,1,0,0" BorderBrush="#E3E8EF" Padding="0,6,0,0" Margin="0,6,0,0">
+                                <Border BorderThickness="0,1,0,0" BorderBrush="#E3E8EF" Padding="0,6,0,0" Margin="0,6,0,0"
+                                        ToolTip="{Binding LimitTip}">
                                     <StackPanel>
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -160,8 +161,10 @@
                                                          AutomationProperties.Name="{Binding Name}" Foreground="#1261CE" Background="#EEF1F5"/>
                                             <TextBlock Grid.Column="3" Text="{Binding PercentText}" Style="{StaticResource Hint}" TextAlignment="Right"/>
                                         </Grid>
-                                        <TextBlock x:Name="Info" Text="{Binding Details}" Margin="0,2,0,0"
-                                                   Style="{StaticResource Hint}" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="Info" Margin="0,2,0,0" Style="{StaticResource Hint}" TextWrapping="Wrap">
+                                            <Run Text="{Binding Plan, Mode=OneWay}" FontWeight="SemiBold"/>
+                                            <Run Text="{Binding Details, Mode=OneWay}"/>
+                                        </TextBlock>
                                     </StackPanel>
                                 </Border>
                                 <DataTemplate.Triggers>

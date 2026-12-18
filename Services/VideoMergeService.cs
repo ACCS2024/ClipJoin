@@ -14,9 +14,10 @@ public sealed class VideoMergeService
 
     public Task<MergeSummary> MergeAsync(FolderAnalysis analysis, string outputPath,
         IProgress<MergeProgress> progress, ConflictResolution conflictResolution = ConflictResolution.Ask,
-        CancellationToken cancellationToken = default, bool compressCovers = true, int maxConcurrentGroups = 0)
+        CancellationToken cancellationToken = default, bool compressCovers = true, int maxConcurrentGroups = 0,
+        bool keepSourceSizes = true)
         => MergeAsync(new MergePlan(analysis, outputPath, cancellationToken), progress, conflictResolution,
-            cancellationToken, compressCovers, maxConcurrentGroups);
+            cancellationToken, compressCovers, maxConcurrentGroups, keepSourceSizes);
 
     // Each worker owns one result. Aggregate only after all workers (including child processes) stop.
     private sealed class Result
@@ -30,7 +31,8 @@ public sealed class VideoMergeService
 
     public async Task<MergeSummary> MergeAsync(MergePlan plan, IProgress<MergeProgress> progress,
         ConflictResolution conflictResolution = ConflictResolution.Ask,
-        CancellationToken cancellationToken = default, bool compressCovers = true, int maxConcurrentGroups = 0)
+        CancellationToken cancellationToken = default, bool compressCovers = true, int maxConcurrentGroups = 0,
+        bool keepSourceSizes = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var ffmpeg = FFmpegHelper.FindFFmpeg() ?? throw new InvalidOperationException("请先安装 FFmpeg。");
@@ -51,7 +53,7 @@ public sealed class VideoMergeService
         MergeSummary summary;
         try
         {
-            var jobs = await PrepareJobsAsync(plan, conflictResolution, results, meter, log, cancellationToken);
+            var jobs = await PrepareJobsAsync(plan, conflictResolution, results, meter, log, keepSourceSizes, cancellationToken);
             if (jobs.Count > 0)
             {
                 var workers = maxConcurrentGroups == 0 ? (Environment.ProcessorCount >= 12 ? 2 : 1)
@@ -60,6 +62,9 @@ public sealed class VideoMergeService
                 var duration = TimeSpan.FromSeconds(jobs.Sum(j => j.Media.Duration));
                 var limit = MergeDeadline.ForDuration(duration, jobs.Count(j => j.Duration == TimeSpan.Zero));
                 using var resources = new MergeResources();
+                log.Write($"优先保留原分辨率：{(keepSourceSizes ? "开" : "关")}，" +
+                    $"{jobs.Count(j => j.Media.Video.KeepsSourceSizes)} 部保留不同分辨率，" +
+                    $"预计需转码视频 {jobs.Sum(j => j.Media.TranscodeCount)} 集，共 {jobs.Sum(j => j.Media.TranscodeDuration) / 60:0.##} 分钟素材。");
                 log.Write($"预检完成，{jobs.Count} 个任务，最多同时处理 {workers} 部，共享 {resources.Parallelism} 个处理名额，整批时限 {FormatTimeSpan(limit)}");
                 await using var batch = new MergeDeadline(limit, cancellationToken, Clock);
                 meter.Begin(jobs, batch, workers);
@@ -100,7 +105,7 @@ public sealed class VideoMergeService
     }
 
     private static async Task<List<MergeJob>> PrepareJobsAsync(MergePlan plan, ConflictResolution resolution,
-        Result[] results, BatchProgress meter, BatchLog log, CancellationToken token)
+        Result[] results, BatchProgress meter, BatchLog log, bool keepSourceSizes, CancellationToken token)
     {
         var groups = plan.Analysis.Groups;
         var pending = new List<(int Index, string File, bool Overwrite)>();
@@ -148,7 +153,7 @@ public sealed class VideoMergeService
                 {
                     Interlocked.Increment(ref probed);
                     meter.Preflight(task, files: 1);
-                });
+                }, keepSourceSizes);
                 jobs.Add(new MergeJob(index, group, file, overwrite, prepared));
                 if (prepared.Duration <= 0)
                     log.Write($"[任务 {index + 1}] {group.Name} 时长未知，使用 2 小时时限。");
@@ -192,12 +197,16 @@ public sealed class VideoMergeService
         {
             var preview = string.Join(" → ", group.VideoFiles.Take(8).Select(Path.GetFileName));
             if (group.VideoFiles.Count > 8) preview += " …";
-            var detail = $"{name}（共 {group.VideoFiles.Count} 集），视频转码 {job.Media.TranscodeCount} 集，" +
-                $"单片时限 {FormatTimeSpan(job.Limit)}";
-            Log($"{detail}  {group.SourceDir}");
+            var detail = $"{name}（共 {group.VideoFiles.Count} 集），视频转码 {job.Media.TranscodeCount} 集";
+            Log($"{detail}，单片超时上限 {FormatTimeSpan(job.Limit)}  {group.SourceDir}");
             Report("准备合并", 0, $"{detail}\n{preview}");
             await MediaMerger.MergeAsync(ffmpeg, group, job.File, job.Overwrite, Report, Log, deadline.Token,
-                job.Media, resources, seconds => estimate.Observe(seconds, deadline.Elapsed));
+                job.Media, resources, seconds => estimate.Observe(seconds, deadline.Elapsed - job.RetryStarted.GetValueOrDefault()),
+                media =>
+                {
+                    job = job with { Media = media, RetryStarted = deadline.Elapsed };
+                    estimate = new TranscodeEstimate(media.TranscodeDuration);
+                });
             result.Published = true;
 
             // Once the video has been committed, a cover failure is a warning, never a failed video.

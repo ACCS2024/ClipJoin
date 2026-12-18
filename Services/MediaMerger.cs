@@ -21,7 +21,8 @@ internal static class MediaMerger
         CancellationToken cancellationToken,
         PreparedMedia? prepared = null,
         MergeResources? resources = null,
-        Action<double>? onTranscodedSeconds = null)
+        Action<double>? onTranscodedSeconds = null,
+        Action<PreparedMedia>? onReplanned = null)
     {
         var files = group.VideoFiles;
         if (prepared == null)
@@ -31,6 +32,32 @@ internal static class MediaMerger
         }
         using var localResources = resources == null ? new MergeResources() : null;
         resources ??= localResources!;
+        try
+        {
+            await MergePreparedAsync(prepared);
+        }
+        catch (InvalidOperationException ex) when (prepared.Video.KeepsSourceSizes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var uniform = PreparedMedia.Create(prepared.Infos, prepared.Sources, keepSourceSizes: false);
+            log($"  保留原分辨率失败：{ex.Message}");
+            onReplanned?.Invoke(uniform);
+            report("切换到统一分辨率", 0, "原分辨率拼接未通过，自动改用统一分辨率重试。");
+            await MergePreparedAsync(uniform);
+        }
+
+        Task MergePreparedAsync(PreparedMedia media) => MergeAttemptAsync(ffmpegPath, group, outputFile, overwrite,
+            report, log, cancellationToken, media, resources, onTranscodedSeconds, onReplanned);
+    }
+
+    // Each attempt owns its staging files. An audio-only retry can reuse segments
+    // within an attempt, but changing the video plan must invalidate all of them.
+    private static async Task MergeAttemptAsync(string ffmpegPath, MergeGroup group, string outputFile,
+        bool overwrite, Action<string, double, string?> report, Action<string> log, CancellationToken cancellationToken,
+        PreparedMedia prepared, MergeResources resources, Action<double>? onTranscodedSeconds,
+        Action<PreparedMedia>? onReplanned)
+    {
+        var files = group.VideoFiles;
         var infos = prepared.Infos;
         var videoPlan = prepared.Video;
         var expectedDuration = prepared.Duration;
@@ -53,7 +80,15 @@ internal static class MediaMerger
         log(expectedDuration > 0 ? $"  总时长: {expectedDuration:F2} 秒" : "  总时长未知");
         for (int i = 0; i < files.Count; i++)
             log($"    [{i + 1,3}] {Path.GetFileName(files[i])}: {VideoFormat.From(infos[i])}，{infos[i].Audio?.ToString() ?? "无音轨"}");
-        if (videoPlan.TranscodeCount > 0)
+        if (videoPlan.KeepsSourceSizes)
+        {
+            var message = $"保留各集原分辨率，直接复制 {files.Count - videoPlan.TranscodeCount} 集视频。" +
+                (videoPlan.TranscodeCount == 0 ? "" : $"其余 {videoPlan.TranscodeCount} 集转为 {videoPlan.Target.Codec}。") +
+                "需要固定分辨率时可在设置中关闭此选项。";
+            log($"  视频方案: {message}");
+            report("保留原分辨率", 0, message);
+        }
+        else if (videoPlan.TranscodeCount > 0)
         {
             var reason = infos.Any(i => i.HasDiscardedVideo) ? "检测到剪辑起点前的隐藏帧" : "视频参数不一致";
             var message = $"{reason}，自动统一为 {videoPlan.Target}，" +
@@ -136,11 +171,19 @@ internal static class MediaMerger
                 {
                     watch.Restart();
                     problem = await VerifyMergedFileAsync(ffmpegPath, partFile, videoPlan, plan.HasAudio, expectedDuration,
-                        direct ? infos.Sum(i => i.VideoFrames) : null, fraction =>
+                        direct || videoPlan.KeepsSourceSizes ? infos.Sum(i => i.VideoFrames) : null, fraction =>
                         {
-                            report($"{phase} {fraction:P0}", Mp4PhaseEnd + 5 * fraction, null);
+                            report($"{phase} {fraction:P0}", Mp4PhaseEnd + (videoPlan.KeepsSourceSizes ? 3 : 5) * fraction, null);
                         }, cancellationToken);
                     log($"  {phase}耗时 {watch.Elapsed.TotalSeconds:F2} 秒");
+                    if (problem == null && videoPlan.KeepsSourceSizes)
+                    {
+                        watch.Restart();
+                        report("正在校验分辨率切换...", 93, null);
+                        await KeyframeVerifier.VerifyAsync(partFile, infos.Select(videoPlan.OutputFor).ToArray(), fraction =>
+                            report("正在校验分辨率切换...", 93 + 2 * fraction, null), cancellationToken);
+                        log($"  分辨率切换校验通过，耗时 {watch.Elapsed.TotalSeconds:F2} 秒");
+                    }
                 }
                 finally { resources.Slots.Release(); }
                 if (problem == null) break;
@@ -158,6 +201,11 @@ internal static class MediaMerger
 
                 File.Delete(partFile);
                 plan = AudioPlan.Create(infos.Select(i => i.Audio).ToList(), forceTranscodeAll: true);
+                // Video for this retry is already staged. The UI should count only audio work.
+                onReplanned?.Invoke(prepared with
+                {
+                    Audio = plan, Video = videoPlan with { TranscodeCount = 0 }, TranscodeDuration = 0
+                });
                 log($"  重试: {plan.Summary}");
                 report("正在统一重编码音频后重试...", 0,
                     $"[{DateTime.Now:HH:mm:ss}] ⚠ 校验未通过（{problem}），改用安全模式重试");
@@ -184,7 +232,7 @@ internal static class MediaMerger
     }
 
     public static async Task<PreparedMedia> PrepareAsync(MergeGroup group, CancellationToken cancellationToken,
-        Action? onFileProbed = null)
+        Action? onFileProbed = null, bool keepSourceSizes = false)
     {
         var files = group.VideoFiles;
         if (files.Count == 0) throw new InvalidOperationException("没有可合并的视频文件。");
@@ -217,12 +265,7 @@ internal static class MediaMerger
             onFileProbed?.Invoke();
         });
 
-        var video = VideoPlan.Create(infos);
-        var audio = AudioPlan.Create(infos.Select(i => i.Audio).ToList());
-        var duration = infos.All(i => i.Duration > 0) ? infos.Sum(i => i.Duration) : 0;
-        var transcode = infos.Where(video.NeedsEncoding).ToList();
-        return new PreparedMedia(infos, sources, video, audio, duration,
-            transcode.All(i => i.Duration > 0) ? transcode.Sum(i => i.Duration) : 0);
+        return PreparedMedia.Create(infos, sources, keepSourceSizes);
     }
 
     private static async Task DirectConcatAsync(string ffmpeg, IReadOnlyList<string> files, string tempDir,
@@ -301,7 +344,6 @@ internal static class MediaMerger
         CancellationToken cancellationToken)
     {
         var infos = prepared.Infos;
-        var videoTarget = prepared.Video.Target;
         var count = infos.Length;
         var fractions = new double[count];
         var encode = infos.Select(prepared.Video.NeedsEncoding).ToArray();
@@ -340,6 +382,7 @@ internal static class MediaMerger
             if (produced[i] != action || !File.Exists(tsFiles[i]))
             {
                 var src = files[i];
+                var videoTarget = prepared.Video.OutputFor(infos[i]);
                 // Retry audio using the original audio source and the already verified video packets.
                 var reuse = encode[i] && produced[i] == AudioAction.Copy && File.Exists(tsFiles[i]);
                 var output = reuse ? tsFiles[i] + ".retry.ts" : tsFiles[i];
@@ -373,7 +416,7 @@ internal static class MediaMerger
         $"-c:a aac -b:a {target.BitrateKbps}k -ar {target.SampleRate} -ac {target.Channels} " +
         "-af aresample=async=1:first_pts=0";
 
-    private static string EncodeVideo(VideoFormat target, int threads)
+    private static string EncodeVideo(VideoFormat target, int threads, bool resize)
     {
         var scale = $"scale={target.Width}:{target.Height}:force_original_aspect_ratio=decrease:force_divisible_by=2";
         var pad = $"pad={target.Width}:{target.Height}:(ow-iw)/2:(oh-ih)/2,setsar=1";
@@ -381,7 +424,8 @@ internal static class MediaMerger
         var encoder = target.Codec == "hevc"
             ? $"libx265 -crf 21 -x265-params pools={threads}:frame-threads=2:log-level=error"
             : "libx264 -crf 18";
-        return $"-vf \"{scale},{pad}\" -c:v {encoder} -threads:v {threads} -preset veryfast -pix_fmt {target.PixelFormat}";
+        var filter = resize ? $"-vf \"{scale},{pad}\" " : "";
+        return $"{filter}-c:v {encoder} -threads:v {threads} -preset veryfast -pix_fmt {target.PixelFormat}";
     }
 
     private static string BuildSegmentArgs(string src, string tsFile, MediaInfo info, VideoFormat? transcodeTo,
@@ -396,7 +440,7 @@ internal static class MediaMerger
         if (transcodeTo is { } format)
         {
             input += "-threads:v 2 -filter_threads 2 ";
-            video = EncodeVideo(format, threads);
+            video = EncodeVideo(format, threads, format.Width != info.Width || format.Height != info.Height);
         }
         else if (FFmpegHelper.GetMp4ToAnnexBFilter(info.VideoCodec) is { } bsf)
             video += $" -bsf:v {bsf}";
@@ -426,19 +470,24 @@ internal static class MediaMerger
         Action<double> report,
         CancellationToken cancellationToken)
     {
+        // Re-encoding the audio cannot restore missing video frames or a wrong video stream.
+        // An incompatible direct MP4 is retried as TS by the caller.
+        string VideoProblem(string detail) => videoPlan.KeepsSourceSizes
+            ? throw new InvalidOperationException(detail) : detail;
+
         var info = await FFmpegHelper.ProbeMediaAsync(file, cancellationToken);
         if (info == null || info.Duration <= 0)
-            return "无法读取合并结果或结果时长无效";
+            return VideoProblem("无法读取合并结果或结果时长无效");
         var reference = videoPlan.Target;
         var decodeVideo = videoPlan.TranscodeCount > 0;
         if (info.VideoCodec != reference.Codec || info.Width != reference.Width || info.Height != reference.Height ||
-            (decodeVideo && info.PixelFormat != reference.PixelFormat))
-            return "合并结果缺少有效视频流或视频参数发生改变";
+            ((decodeVideo || videoPlan.KeepsSourceSizes) && info.PixelFormat != reference.PixelFormat))
+            return VideoProblem("合并结果缺少有效视频流或视频参数发生改变");
 
+        if (expectedFrames.HasValue && info.VideoFrames != expectedFrames)
+            return VideoProblem($"合并后视频帧数不符（期望 {expectedFrames}，实际 {info.VideoFrames}）");
         if (expectedDuration > 0 && Math.Abs(info.Duration - expectedDuration) > Math.Max(1.0, expectedDuration * 0.02))
             return $"总时长与各分集之和不符（期望 {expectedDuration:F1}s，实际 {info.Duration:F1}s）";
-        if (expectedFrames.HasValue && info.VideoFrames != expectedFrames)
-            return $"合并后视频帧数不符（期望 {expectedFrames}，实际 {info.VideoFrames}）";
 
         if (hasAudio && info.Audio == null)
             return "合并结果缺少音轨";

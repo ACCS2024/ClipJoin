@@ -67,6 +67,10 @@
                         </DockPanel>
                         <TextBlock Style="{StaticResource Hint}"
                                    Text="自动按 CPU 选择，最多同时处理两部。若硬盘繁忙可选 1 部，片内的分集仍会并行处理。"/>
+                        <CheckBox x:Name="KeepSourceSizesBox" Content="优先保留各集原分辨率（快速合并）"
+                                  VerticalContentAlignment="Center" Padding="6,0,0,0" Cursor="Hand"/>
+                        <TextBlock Style="{StaticResource Hint}" Margin="22,4,0,16"
+                                   Text="分辨率不同时，尽量直接复制兼容的视频，减少转码。若发布平台或播放器要求整片分辨率固定，请关闭此选项。"/>
                         <Border BorderBrush="#E8E8E8" BorderThickness="0,1,0,0" Margin="0,0,0,16"/>
                         <TextBlock Text="封面图片" Style="{StaticResource SectionTitle}"/>
                         <CheckBox x:Name="CompressCoversBox" Content="自动压缩输出封面"

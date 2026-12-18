@@ -306,6 +306,7 @@ public static class FFmpegHelper
         {
             Width = width, Height = height, PixelFormat = pixelFormat, FormatName = formatName,
             VideoFrames = frames, HasDiscardedVideo = discarded,
+            StartsWithKeyframe = firstPacket?.Contains('K') == true,
             CopyConfiguration = firstPacket?.Contains('K') == true && !discarded ? ReadCopyConfiguration(streams) : null
         };
     }
@@ -431,6 +432,7 @@ public record MediaInfo(
     public string? FormatName { get; init; }
     internal long? VideoFrames { get; init; }
     internal bool HasDiscardedVideo { get; init; }
+    internal bool StartsWithKeyframe { get; init; }
     internal string? CopyConfiguration { get; init; }
 }
 

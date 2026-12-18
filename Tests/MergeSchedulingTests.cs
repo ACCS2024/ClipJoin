@@ -50,6 +50,39 @@ public sealed class MergeSchedulingTests
     }
 
     [Fact]
+    public async Task FallbackShowsCurrentAttemptWithOneDeadlineAndNoDoubleCounting()
+    {
+        var video = new VideoPlan(new VideoFormat("hevc", 1080, 1920, "yuv420p"), 0, KeepsSourceSizes: true);
+        var media = new PreparedMedia([], [], video, AudioPlan.Create([]), 100, 0);
+        var job = new MergeJob(0, new MergeGroup { Name = "A" }, "A", false, media);
+        var seen = new List<MergeProgress>();
+        var clock = new ManualClock();
+        await using var deadline = new MergeDeadline(job.Limit, default, clock);
+        var meter = new BatchProgress(new Collector(seen.Add), 1, clock);
+        meter.Begin([job], deadline, 1);
+        clock.Advance(TimeSpan.FromSeconds(60));
+        meter.Update(job, "校验", 93, deadline.Elapsed, default);
+        Assert.True(seen[^1].ActiveGroups[0].KeepsSourceSizes);
+        var strict = job with
+        {
+            RetryStarted = deadline.Elapsed,
+            Media = media with { Video = new VideoPlan(video.Target, 2), TranscodeDuration = 50 }
+        };
+        clock.Advance(TimeSpan.FromSeconds(15));
+        meter.Update(strict, "处理分集", 12, deadline.Elapsed, TimeSpan.FromSeconds(30));
+        var view = Assert.Single(seen[^1].ActiveGroups);
+        Assert.StartsWith("重试", view.CurrentTask);
+        Assert.Equal(12, view.Percent);
+        Assert.Equal(93, seen[^1].TotalPercent);
+        Assert.False(view.KeepsSourceSizes);
+        Assert.Equal(2, view.VideoTranscodeCount);
+        Assert.Equal(TimeSpan.FromSeconds(75), view.Elapsed);
+        Assert.Equal(TimeSpan.FromSeconds(120), view.TimeLimit);
+        meter.Finish(strict, "完成", error: false, elapsed: deadline.Elapsed);
+        Assert.Equal(100, seen[^1].TotalPercent);
+    }
+
+    [Fact]
     public async Task ConcurrentProgressKeepsQueueOrderAndDoesNotGoBackOnRetry()
     {
         static MergeJob Job(int index, double duration)

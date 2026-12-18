@@ -4,7 +4,8 @@ namespace ClipJoin.Services;
 public sealed record ActiveMerge(
     int Index, string Name, string CurrentTask, double Percent,
     TimeSpan Duration, TimeSpan TranscodeDuration, TimeSpan Elapsed,
-    TimeSpan EstimatedTranscode, TimeSpan EstimatedRemaining, TimeSpan TimeLimit, int VideoTranscodeCount = 0);
+    TimeSpan EstimatedTranscode, TimeSpan EstimatedRemaining, TimeSpan TimeLimit, int VideoTranscodeCount = 0,
+    int AudioAdjustedCount = 0, bool KeepsSourceSizes = false);
 
 /// <summary>
 /// Progress information reported during the merge operation.

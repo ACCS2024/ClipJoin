@@ -14,6 +14,7 @@ public sealed class SettingsTests : IDisposable
     {
         var settings = AppSettings.Load(PathToSettings);
         Assert.True(settings.CompressCovers);
+        Assert.True(settings.KeepSourceSizes);
         Assert.Equal(0, settings.MaxConcurrentGroups);
         Assert.Equal(ConflictResolution.Ask, settings.DefaultConflictResolution);
         Assert.False(settings.IsConfigured);
@@ -35,16 +36,40 @@ public sealed class SettingsTests : IDisposable
     }
 
     [Fact]
+    public void ExistingSettingsKeepOtherChoicesAndDefaultToPreservingSourceSizes()
+    {
+        File.WriteAllText(PathToSettings,
+            """{"CompressCovers":false,"MaxConcurrentGroups":2,"DefaultConflictResolution":"Skip"}""");
+        var settings = AppSettings.Load(PathToSettings);
+        Assert.True(settings.KeepSourceSizes);
+        settings.KeepSourceSizes = false;
+        settings.Save(PathToSettings);
+
+        var reloaded = AppSettings.Load(PathToSettings);
+        Assert.False(reloaded.KeepSourceSizes);
+        Assert.False(reloaded.CompressCovers);
+        Assert.Equal(2, reloaded.MaxConcurrentGroups);
+        Assert.Equal(ConflictResolution.Skip, reloaded.DefaultConflictResolution);
+
+        reloaded.KeepSourceSizes = true;
+        reloaded.Save(PathToSettings);
+        using var saved = JsonDocument.Parse(File.ReadAllText(PathToSettings));
+        Assert.True(saved.RootElement.GetProperty("KeepSourceSizes").GetBoolean());
+        Assert.False(saved.RootElement.GetProperty("CompressCovers").GetBoolean());
+    }
+
+    [Fact]
     public void InvalidPreferencesDoNotOptIntoOverwriteOrDisableCompression()
     {
         File.WriteAllText(PathToSettings,
-            """{"DefaultConflictResolution":99,"Model":null,"ApiEndpoint":null,"CompressCovers":"unknown","MaxConcurrentGroups":999}""");
+            """{"DefaultConflictResolution":99,"Model":null,"ApiEndpoint":null,"CompressCovers":"unknown","MaxConcurrentGroups":999,"KeepSourceSizes":"false"}""");
         var settings = AppSettings.Load(PathToSettings);
         Assert.Equal(0, settings.MaxConcurrentGroups);
         Assert.Equal(ConflictResolution.Ask, settings.DefaultConflictResolution);
         Assert.Equal(AppSettings.DefaultModel, settings.Model);
         Assert.False(settings.IsConfigured);
         Assert.True(settings.CompressCovers);
+        Assert.True(settings.KeepSourceSizes);
     }
 
     [Fact]
